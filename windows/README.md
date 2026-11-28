@@ -86,6 +86,11 @@ command mode / voice macros / cleanup policy → paste.
   0.3 s above its own noise floor (`SpeechHeuristics`, 15th-percentile RMS × 3)
   finishes locally as "Nothing to transcribe" in under a second.
 
+- **Transcription mode** (AI Provider page): `verbatim` keeps every word as
+  spoken — profanity included — and the result runs through the configured
+  cleanup; `smart` (default) lets the model trim disfluencies itself. The mode
+  rides in the Live setup frame; the record-then-transcribe fallback keeps the
+  provider default.
 - **Cleanup policy**: Google transcripts (live or record-then-transcribe) paste as-is;
   Groq transcripts are cleaned by the LLM when the Processing-page checkbox is on. Context is awaited
   only by the cleanup and command-mode branches — never on the paste path for Google.
