@@ -60,3 +60,20 @@ Rollback: `mv /tmp/OmniFlow.app.bak /Applications/OmniFlow.app`.
   don't launch it casually.
 - Verified 2026-11-11: `feat/gemini-transcription-mode` build installed with
   zero permission prompts; DR match confirmed before install.
+
+## Release notarization (after CI attaches the DMG)
+
+CI builds and Developer ID-signs the DMG but skips notarization (no Apple
+credentials in repo secrets). Notarize locally — the keychain profile
+`marathoner-notary` already holds the credentials:
+
+```bash
+make ARCH=universal APP_NAME=OmniFlow BUNDLE_ID=com.nick8cyber.omniflow CODESIGN_IDENTITY="Developer ID Application: Nikita Somov (4A9AUNB2QS)"
+rm -rf build/dmg-staging && mkdir -p build/dmg-staging
+cp -R build/OmniFlow.app build/dmg-staging/ && ln -s /Applications build/dmg-staging/Applications
+hdiutil create -volname OmniFlow -srcfolder build/dmg-staging -ov -format UDZO build/OmniFlow.dmg
+codesign --force --sign "Developer ID Application: Nikita Somov (4A9AUNB2QS)" build/OmniFlow.dmg
+xcrun notarytool submit build/OmniFlow.dmg --keychain-profile marathoner-notary --wait
+xcrun stapler staple build/OmniFlow.dmg && xcrun stapler validate build/OmniFlow.dmg
+gh release upload <tag> build/OmniFlow.dmg -R nick8cyber/OmniFlow --clobber
+```
