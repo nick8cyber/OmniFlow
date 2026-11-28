@@ -1,4 +1,4 @@
-# FreeFlow UI capture helper.
+# OmniFlow UI capture helper.
 # Modes:
 #   launch  - start -Exe with -ExeArgs, wait for a window whose title contains -Title, foreground, capture -> -Out
 #   shot    - find existing window (-Title), foreground, capture -> -Out
@@ -8,7 +8,7 @@ param(
   [string]$Mode = "shot",
   [string]$Exe = "",
   [string]$ExeArgs = "",
-  [string]$Title = "FreeFlow Settings",
+  [string]$Title = "OmniFlow Settings",
   [string]$Out = "",
   [int]$RelX = -1,
   [int]$RelY = -1,
@@ -84,7 +84,7 @@ function Get-Target([string]$substring, [int]$timeoutMs) {
         if ($hwnd -ne [IntPtr]::Zero) { return $hwnd }
         Start-Sleep -Milliseconds 150
     } while ($sw.ElapsedMilliseconds -lt $timeoutMs)
-    throw "window with title containing '$substring' not found (enumOk=$([FFWin]::LastEnumOk), procAlive=$([string]::Join(',', @(Get-Process FreeFlow -ErrorAction SilentlyContinue | ForEach-Object { $_.Id }))))"
+    throw "window with title containing '$substring' not found (enumOk=$([FFWin]::LastEnumOk), procAlive=$([string]::Join(',', @(Get-Process OmniFlow -ErrorAction SilentlyContinue | ForEach-Object { $_.Id }))))"
 }
 
 function Save-Shot([IntPtr]$hwnd, [string]$path) {

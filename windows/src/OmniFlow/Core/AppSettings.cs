@@ -181,40 +181,8 @@ public static class SettingsStore
 {
     private const string DpapiPrefix = "dpapi:";
     private static readonly object FileLock = new();
-    private static bool _legacyMigrated;
-
     public static string DirectoryPath =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "OmniFlow");
-
-    /// <summary>Directory of the previous product naming; its data (DPAPI-protected
-    /// keys included — they are user-scoped, not path-scoped) moves once on first
-    /// access so an upgrade never looks like a settings reset.</summary>
-    private static string LegacyDirectoryPath =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "FreeFlow");
-
-    /// <summary>One-time carry-over of every data file from the legacy directory
-    /// (settings, history, cooldowns, last-failed recording). Runs before any
-    /// consumer touches the new path; failures are silent — a fresh start is the
-    /// fallback, never an error dialog.</summary>
-    private static void MigrateLegacyDirectoryIfNeeded()
-    {
-        if (_legacyMigrated) return;
-        _legacyMigrated = true;
-        try
-        {
-            var legacy = LegacyDirectoryPath;
-            if (!Directory.Exists(legacy) || Directory.Exists(DirectoryPath)) return;
-            Directory.CreateDirectory(DirectoryPath);
-            foreach (var file in Directory.GetFiles(legacy))
-            {
-                File.Copy(file, Path.Combine(DirectoryPath, Path.GetFileName(file)));
-            }
-        }
-        catch (Exception)
-        {
-            // Migration is best-effort: missing or locked legacy files mean defaults.
-        }
-    }
 
     public static string FilePath => Path.Combine(DirectoryPath, "settings.json");
 
@@ -222,8 +190,7 @@ public static class SettingsStore
     {
         lock (FileLock)
         {
-            MigrateLegacyDirectoryIfNeeded();
-            try
+                try
             {
                 if (!File.Exists(FilePath)) return new AppSettings();
                 var json = File.ReadAllText(FilePath);
@@ -279,8 +246,7 @@ public static class SettingsStore
     {
         lock (FileLock)
         {
-            MigrateLegacyDirectoryIfNeeded();
-            Directory.CreateDirectory(DirectoryPath);
+                Directory.CreateDirectory(DirectoryPath);
             var copy = Clone(settings);
             copy.GeminiApiKey = Protect(settings.GeminiApiKey);
             copy.GroqApiKey = Protect(settings.GroqApiKey);

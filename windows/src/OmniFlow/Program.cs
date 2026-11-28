@@ -59,7 +59,6 @@ internal static class Program
         try
         {
             const string valueName = "OmniFlow";
-            const string legacyValueName = "FreeFlow"; // pre-rename installs
             const string runKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
             using var runKey = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(runKeyPath, writable: true)
                 ?? Microsoft.Win32.Registry.CurrentUser.CreateSubKey(runKeyPath, writable: true);
@@ -74,9 +73,6 @@ internal static class Program
             {
                 runKey.DeleteValue(valueName, false);
             }
-            // A value left by the previous naming points at an exe that no longer
-            // exists after the upgrade — drop it so autostart never resurrects it.
-            if (runKey.GetValue(legacyValueName) != null) runKey.DeleteValue(legacyValueName, false);
         }
         catch
         {

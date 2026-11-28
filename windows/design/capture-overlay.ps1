@@ -1,5 +1,5 @@
 # Capture the dictation overlay demo on every connected monitor.
-# Launches FreeFlow --demo-overlay (dev helper), parks the cursor on each
+# Launches OmniFlow --demo-overlay (dev helper), parks the cursor on each
 # monitor in turn so the card anchors there, and grabs three states per
 # monitor: recording (equalizer + live transcript), processing status, and
 # the error card. Screenshots land in -OutDir as monitor<N>-<state>.png.
@@ -7,7 +7,7 @@
 # Usage:  powershell -File capture-overlay.ps1 [-Exe path] [-OutDir dir]
 # ASCII only: PowerShell 5.1 reads BOM-less scripts as ANSI.
 param(
-  [string]$Exe = "..\src\FreeFlow\bin\Debug\net8.0-windows\FreeFlow.exe",
+  [string]$Exe = "..\src\OmniFlow\bin\Debug\net8.0-windows\OmniFlow.exe",
   [string]$OutDir = ".\overlay-shots"
 )
 
@@ -105,7 +105,7 @@ foreach ($mon in [FFCap]::Monitors()) {
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $hwnd = [IntPtr]::Zero
     while ($sw.ElapsedMilliseconds -lt 8000) {
-        $hwnd = [FFCap]::FindByTitle("FreeFlow Overlay")
+        $hwnd = [FFCap]::FindByTitle("OmniFlow Overlay")
         if ($hwnd -ne [IntPtr]::Zero) { break }
         Start-Sleep -Milliseconds 100
     }
