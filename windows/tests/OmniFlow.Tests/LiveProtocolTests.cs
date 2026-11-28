@@ -24,20 +24,42 @@ public class LiveProtocolTests
     [Fact]
     public void SetupMessagePinsModelAndEnablesInputTranscription()
     {
-        var json = LiveTranscriptionService.BuildSetupMessage("gemini-3.5-transcribe-live", "ru");
+        var json = LiveTranscriptionService.BuildSetupMessage("gemini-3.5-transcribe-live", "ru", "smart");
         using var doc = JsonDocument.Parse(json);
         var setup = doc.RootElement.GetProperty("setup");
         Assert.Equal("models/gemini-3.5-transcribe-live", setup.GetProperty("model").GetString());
         Assert.True(setup.TryGetProperty("inputAudioTranscription", out var transcription));
+        // ADR-0010: the transcription mode travels as an uppercase wire value in
+        // the Live setup frame (SMART/VERBATIM), lowercase in the batch API.
+        Assert.Equal("SMART", transcription.GetProperty("mode").GetString());
         // languageCodes is a BCP-47 array; a "language" string field makes the
         // server never answer setupComplete (verified against the live service).
         Assert.Equal("ru", transcription.GetProperty("languageCodes")[0].GetString());
     }
 
     [Fact]
+    public void SetupMessageUppercasesVerbatimMode()
+    {
+        var json = LiveTranscriptionService.BuildSetupMessage("gemini-3.5-transcribe-live", "", "verbatim");
+        using var doc = JsonDocument.Parse(json);
+        var transcription = doc.RootElement.GetProperty("setup").GetProperty("inputAudioTranscription");
+        Assert.Equal("VERBATIM", transcription.GetProperty("mode").GetString());
+        Assert.False(transcription.TryGetProperty("languageCodes", out _));
+    }
+
+    [Fact]
+    public void SetupMessageOmitsModeWhenUnset()
+    {
+        var json = LiveTranscriptionService.BuildSetupMessage("models/gemini-3.5-transcribe-live", "", null);
+        using var doc = JsonDocument.Parse(json);
+        var setup = doc.RootElement.GetProperty("setup");
+        Assert.False(setup.GetProperty("inputAudioTranscription").TryGetProperty("mode", out _));
+    }
+
+    [Fact]
     public void SetupMessageOmitsLanguageWhenEmpty()
     {
-        var json = LiveTranscriptionService.BuildSetupMessage("models/gemini-3.5-transcribe-live", "");
+        var json = LiveTranscriptionService.BuildSetupMessage("models/gemini-3.5-transcribe-live", "", "smart");
         using var doc = JsonDocument.Parse(json);
         var setup = doc.RootElement.GetProperty("setup");
         Assert.False(setup.GetProperty("inputAudioTranscription").TryGetProperty("languageCodes", out _));

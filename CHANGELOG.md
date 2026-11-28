@@ -10,6 +10,18 @@ This project uses semantic versioning for public releases. Use `MAJOR.MINOR.PATC
 - `MINOR` changes add user-visible features and improvements.
 - `PATCH` changes fix bugs, polish existing behavior, or make small internal improvements.
 
+## [0.6.0] - 2026-11-28
+
+### Added
+
+- **Переключатель режима транскрипции Gemini** (Settings → AI Provider, обе платформы): **verbatim** — все слова дословно, мат сохраняется (правка выполняется обычным cleanup-пайплайном по настройкам Processing); **smart** — модель сама чистит речь (прежнее поведение, дефолт). На маке параметр идёт в Live setup и батч; на Windows — в Live setup (батч держит провайдерский дефолт).
+- Каталог моделей провайдера подтягивается в дропдауны настроек; LLM-пути ушли с устаревшего gemini-2.5-flash на 3.1-flash-lite.
+- Windows: updater (трей → «Check for Updates…»), «Mute system audio while dictating», громкость звуков, гейт цели вставки (ADR-0009), аудит-фиксы R1–R5/R7/R8/S1/S2/S4, ребрендинг OmniFlow (exe — OmniFlow.exe, данные переносятся из старого каталога).
+
+### Fixed
+
+- Гонка обновления списка моделей в дропдаунах; вставка больше не держится за зависший контекст-запрос; в Windows-пайплайне — самовосстановление хука, порядок flush/setupComplete, гарантированный audioStreamEnd, асинхронный teardown по Esc, лок макросов/истории, карантин битого settings.json.
+
 ## [0.5.1] - 2026-11-08
 
 ### Fixed

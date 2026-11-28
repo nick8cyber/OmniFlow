@@ -47,6 +47,7 @@ public sealed partial class SettingsForm : Form
     private CheckBox _appendTrailingSpace = null!;
     private CheckBox _pressEnter = null!;
     private CheckBox _muteSystemAudio = null!;
+    private ComboBox _transcriptionMode = null!;
     private NumericUpDown _soundVolume = null!;
     private Dictionary<string, string> _macroDraft = new();
     private CheckBox _preserveExactWording = null!;
@@ -256,6 +257,7 @@ public sealed partial class SettingsForm : Form
         _settings.AppendTrailingSpace = _appendTrailingSpace.Checked;
         _settings.PressEnterEnabled = _pressEnter.Checked;
         _settings.MuteSystemAudioDuringDictation = _muteSystemAudio.Checked;
+        _settings.TranscriptionMode = _transcriptionMode.SelectedItem as string ?? "smart";
         _settings.SoundVolume = (float)(_soundVolume.Value / 100m);
         // R5: the macro editor staged its changes in a draft — commit only now,
         // together with everything else (an abandoned settings window used to

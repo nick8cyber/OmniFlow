@@ -248,7 +248,8 @@ public sealed class Pipeline
                     : settings.RealtimeStreamingModel,
                 string.IsNullOrEmpty(settings.TranscriptionLanguage)
                     ? null
-                    : settings.TranscriptionLanguage));
+                    : settings.TranscriptionLanguage,
+                settings.TranscriptionMode));
             lock (_gate) _live = live;
             live.PartialTranscript += text => Post(() => PartialTranscript?.Invoke(text));
             live.Failed += _ => Post(() => StatusChanged?.Invoke("Realtime failed — falling back"));

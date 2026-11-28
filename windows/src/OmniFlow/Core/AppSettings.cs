@@ -104,6 +104,11 @@ public sealed class AppSettings
     // --- Misc ---
     public bool HasCompletedSetup { get; set; } = false;
 
+    // --- Transcription (macOS ADR-0010 parity: gemini_transcription_mode) ---
+    // Applies to the Gemini Live setup frame; the Windows batch path keeps the
+    // provider default (no mode field in audioTranscriptionConfig — unverified).
+    public string TranscriptionMode { get; set; } = "smart";
+
     // --- Sound (macOS parity: "Mute audio when dictation starts" + volume) ---
     public bool MuteSystemAudioDuringDictation { get; set; } = false;
     public float SoundVolume { get; set; } = 1f;

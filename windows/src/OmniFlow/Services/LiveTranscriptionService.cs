@@ -20,7 +20,7 @@ namespace OmniFlow.Services;
 /// </summary>
 public sealed class LiveTranscriptionService : IAsyncDisposable
 {
-    public sealed record Configuration(string BaseUrl, string ApiKey, string Model, string? Language);
+    public sealed record Configuration(string BaseUrl, string ApiKey, string Model, string? Language, string? TranscriptionMode = null);
 
     /// <summary>Full interim transcript so far (replaces the previous value, not a delta).</summary>
     public event Action<string>? PartialTranscript;
@@ -64,7 +64,7 @@ public sealed class LiveTranscriptionService : IAsyncDisposable
     /// <summary>The setup message; inputAudioTranscription sits at setup level (verified).
     /// Language hints go in languageCodes (BCP-47 array) — a "language" string field
     /// makes the server never answer setupComplete.</summary>
-    public static string BuildSetupMessage(string model, string? language)
+    public static string BuildSetupMessage(string model, string? language, string? transcriptionMode)
     {
         using var stream = new MemoryStream();
         using (var writer = new Utf8JsonWriter(stream))
@@ -75,6 +75,12 @@ public sealed class LiveTranscriptionService : IAsyncDisposable
             writer.WriteString("model", model.StartsWith("models/", StringComparison.Ordinal) ? model : "models/" + model);
             writer.WritePropertyName("inputAudioTranscription");
             writer.WriteStartObject();
+            if (!string.IsNullOrWhiteSpace(transcriptionMode))
+            {
+                // ADR-0010: wire mode is uppercase (SMART/VERBATIM) in the Live setup
+                // frame, lowercase in the batch Interactions API.
+                writer.WriteString("mode", transcriptionMode.ToUpperInvariant());
+            }
             if (!string.IsNullOrWhiteSpace(language))
             {
                 writer.WritePropertyName("languageCodes");
@@ -156,7 +162,7 @@ public sealed class LiveTranscriptionService : IAsyncDisposable
     {
         try
         {
-            await SendTextAsync(BuildSetupMessage(_config.Model, _config.Language), ws, ct);
+            await SendTextAsync(BuildSetupMessage(_config.Model, _config.Language, _config.TranscriptionMode), ws, ct);
             while (await _outgoing.Reader.WaitToReadAsync(ct))
             {
                 while (_outgoing.Reader.TryRead(out var message))

@@ -89,6 +89,8 @@ public sealed partial class SettingsForm
 
     // ------------------------------------------------------------- providers
 
+    private static readonly string[] TranscriptionModes = { "smart", "verbatim" };
+
     private static readonly string[] GeminiVoiceModels =
         { "gemini-3.5-transcribe", "gemini-3.5-transcribe-live", "gemini-2.5-flash" };
 
@@ -132,6 +134,13 @@ public sealed partial class SettingsForm
             ThemeInputs.Text(out _geminiKey, "Paste your Gemini API key", password: true));
         Grids.Row(gemini.Body, "Voice input model",
             _geminiModel = ModelCombo(GeminiVoiceModels, _settings.TranscriptionModelGemini));
+        _transcriptionMode = ModelCombo(TranscriptionModes, _settings.TranscriptionMode);
+        Grids.Row(gemini.Body, "Transcription mode",
+            _transcriptionMode);
+        Grids.Span(gemini.Body, Theme.Caption(
+            "verbatim = every word as spoken, profanity included (cleanup runs afterwards per Processing settings); " +
+            "smart = the model trims disfluencies and rephrases on its own."),
+            0, Theme.S);
         Grids.Span(gemini.Body, Theme.Caption(
             "live = realtime streaming (Live API); use gemini-3.5-transcribe for the default record-then-transcribe flow."),
             0, Theme.S);
