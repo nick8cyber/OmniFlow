@@ -16,6 +16,7 @@
 | [0008](0008-branding.md) | accepted | Новая иконка «волна → текст», GitHub-промо убрано из UI |
 | [0009](0009-paste-target-gate.md) | accepted | Верификация цели вставки перед Cmd+V/Ctrl+V; упавший Edit-трансформ не вставляет |
 | [0010](0010-gemini-transcription-mode.md) | accepted | Режим транскрипции Gemini smart/verbatim настраиваемый; verbatim идёт в OmniFlow cleanup |
+| [0011](0011-local-pasteboard-handoff-isolation.md) | accepted | Временная запись и откат буфера диктовки изолированы на текущем Mac (.currentHostOnly), remote Universal Clipboard и file promises не вычитываются |
 Дерево принятия решений: [decision-tree.md](decision-tree.md).
 
 Правило: новое значимое решение → новый файл `NNNN-kebab-title.md` + строка

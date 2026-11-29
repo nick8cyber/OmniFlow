@@ -1,20 +1,17 @@
 # 32 — Тесты
 
-Спека тестового слоя. Референс: `Tests/` — **17 файлов**: `TestMain.swift`,
-`TestSupport.swift` и **15 сюитов**: `AIProviderTests`,
+Спека тестового слоя. Референс: `Tests/` — **22 файла**: `TestMain.swift`,
+`TestSupport.swift` и **20 сюитов**: `AIProviderTests`,
 `AppContextServiceTests`, `AppSettingsDefaultsTests`,
 `GeminiLiveTranscriptionTests`, `GeminiTranscriptionTests`,
-`LiveAudioLevelNormalizerTests`, `LiveTranscriptAccumulatorTests`,
-`LLMCooldownManagerTests`, `ModelConfigurationTests`,
-`PostProcessingFallbackTests`, `SemanticVersionTests`, `ShortcutCoreTests`,
-`SpeechHeuristicsTests`, `TranscriptionServiceTests`,
-`TranscriptTextCoreTests`.
-(Сюит `TranscriptionServiceTests` добавлен аудитом B: контракт
-`validateAPIKey -> ValidateOutcome` (01 §4.1) требует покрытия, а отдельного
-сюита для `Sources/TranscriptionService.swift` не было. Сюиты
-`LiveAudioLevelNormalizerTests`, `PostProcessingFallbackTests`,
-`AppSettingsDefaultsTests` и press-enter блок `TranscriptTextCoreTests`
-добавлены фиксом по аудиту A.)
+`LiveAudioLevelNormalizerTests`, `LiveFinishDecisionTests`,
+`LiveTranscriptAccumulatorTests`, `LLMCooldownManagerTests`,
+`ModelConfigurationTests`, `ModelListServiceTests`, `OverlayTextFitterTests`,
+`PasteGateTests`, `PasteboardPolicyTests`, `PostProcessingFallbackTests`,
+`SemanticVersionTests`, `ShortcutCoreTests`, `SpeechHeuristicsTests`,
+`TranscriptionServiceTests`, `TranscriptTextCoreTests`.
+(Сюиты добавлялись последовательно по спекам/аудитам и ADR-0004/0009/0011;
+для всех 20 актуальный порядок вызова закреплён в `TestMain.swift`.)
 
 Никакого XCTest: свой мини-раннер на `fatalError`. Первое непройденное
 ожидание роняет процесс с `file:line` — это и есть «красный» прогон.
@@ -29,15 +26,23 @@
 @main
 struct OmniFlowTests {
     static func main() {
+        OverlayTextFitterTests.run()
+        PasteGateTests.run()
+        PasteboardPolicyTests.run()
+        AIProviderTests.run()
         AppContextServiceTests.run()
         AppSettingsDefaultsTests.run()
         GeminiLiveTranscriptionTests.run()
         GeminiTranscriptionTests.run()
         LiveAudioLevelNormalizerTests.run()
+        LiveFinishDecisionTests.run()
+        LiveTranscriptAccumulatorTests.run()
         ModelConfigurationTests.run()
+        ModelListServiceTests.run()
         PostProcessingFallbackTests.run()
         ShortcutCoreTests.run()
         SemanticVersionTests.run()
+        SpeechHeuristicsTests.run()
         LLMCooldownManagerTests.run()
         TranscriptionServiceTests.run()
         TranscriptTextCoreTests.run()
@@ -572,25 +577,31 @@ Translate (`translateVerbatim`, spec 11 §4.7):
 | Сьют | Тестирует (продакшн) | Спека |
 |---|---|---|
 | `SemanticVersionTests` | `Sources/SemanticVersion.swift` | 31 |
-| `PasteboardPolicyTests` | `Sources/PasteboardPolicy.swift` | 00 §4.9 |
+| `OverlayTextFitterTests` | `Sources/OverlayTextFit.swift` | 30 |
+| `PasteGateTests` | `Sources/PasteGate.swift` | 00, ADR-0009 |
+| `PasteboardPolicyTests` | `Sources/PasteboardPolicy.swift` | 00 §4.9, ADR-0011 |
 | `ShortcutCoreTests` | `Sources/ShortcutCore/` (ShortcutMatcher, ShortcutModels, DictationShortcutSessionController, ShortcutValidation, ShortcutBinding) | 2x (шорткаты) |
 | `TranscriptTextCoreTests` | `Sources/TranscriptTextCore.swift` | 2x |
 | `ModelConfigurationTests` | `Sources/ModelConfiguration.swift` | 2x |
+| `ModelListServiceTests` | `Sources/ModelListService.swift` | 30 |
 | `AppContextServiceTests` | `Sources/AppContextService.swift` (+ModelConfiguration) | 2x |
 | `GeminiTranscriptionTests` | `Sources/GeminiTranscription.swift` | 2x |
 | `GeminiLiveTranscriptionTests` | `Sources/GeminiLiveTranscription.swift` | 2x |
 | `LLMCooldownManagerTests` | `Sources/LLMCooldownManager.swift` (+PostProcessingService: circuit breaker / cooldown-skip) | 2x |
 | `TranscriptionServiceTests` | `Sources/TranscriptionService.swift` (validateAPIKey / ValidateOutcome, 01 §4.1) | 2x |
 | `LiveAudioLevelNormalizerTests` | `Sources/LiveAudioLevelNormalizer.swift` | 20 §9 |
+| `LiveFinishDecisionTests` | `Sources/GeminiLiveTranscriptionService.swift` / `RealtimeTranscriptionService.swift` | 10, ADR-0002 |
+| `LiveTranscriptAccumulatorTests` | `Sources/LiveTranscriptAccumulator.swift` | 10 §6.7 |
 | `PostProcessingFallbackTests` | `Sources/PostProcessingService.swift` (fallback-матрицы, transport-инъекция) | 11 §4.5–4.7, §6 |
 | `AppSettingsDefaultsTests` | `Sources/AppSettingsDefaults.swift` (читается AppState) | 00 §2.2 |
+| `SpeechHeuristicsTests` | `Sources/SpeechHeuristics.swift` | 10 §7.3, ADR-0004 |
 | `AIProviderTests` | `Sources/AIProvider.swift` (миграция/подстройка моделей/скип cleanup) | 30 §6.3 |
 
 ---
 
 ## Чек-лист реализации тестов
 
-- [ ] TestMain `@main` вызывает 15 сьютов в фиксированном порядке (AIProviderTests — первым), печатает `OmniFlowTests passed`
+- [ ] TestMain `@main` вызывает 20 сьютов в фиксированном порядке (`OverlayTextFitterTests` — первым), печатает `OmniFlowTests passed`
 - [ ] TestSupport: expect / expectEqual / expectApproximatelyEqual (accuracy 1e-6) на fatalError c #filePath/#line
 - [ ] Каждый сьют — enum со static run() и приватными test-функциями
 - [ ] SemanticVersion: 4 теста §2, включая каноническую цепочку prerelease

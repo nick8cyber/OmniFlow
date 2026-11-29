@@ -27,8 +27,9 @@ flowchart TD
     LLM -- 429/4xx --> FF[Fail fast + cooldown<br/>ADR-0003]
     FF --> RECOVER[История: Retry / Paste Last Recording]
     LLM -- ok --> OUT2[Вставка очищенного]
-    OUT --> GATE{Гейт цели вставки<br/>ADR-0009}
-    OUT2 --> GATE
+    OUT --> PB["Буфер .currentHostOnly<br/>без чтения Handoff, ADR-0011"]
+    OUT2 --> PB
+    PB --> GATE{Гейт цели вставки<br/>ADR-0009}
     GATE -- "фокус на месте / выделение совпало" --> V[Cmd+V / Ctrl+V]
     GATE -- "фокус ушёл / выделение изменилось" --> SKIP[Отмена: транскрипт на буфере<br/>ручная вставка]
 ```
@@ -46,3 +47,4 @@ flowchart TD
 | Куда класть новую настройку? | 0007 | Вкладка по ментальной модели, не General |
 | Показывать ли GitHub-промо/звёзды в UI? | 0008 | Нет |
 | Вставлять ли вслепую? | 0009 | Нет — гейт цели: фокус + выделение перечитываются перед нажатием |
+| Синхронизировать ли временный буфер диктовки через Handoff? | 0011 | Нет — .currentHostOnly + writeObjects; remote Universal Clipboard и lazy promises не снэпшотятся |

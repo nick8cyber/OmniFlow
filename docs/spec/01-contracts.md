@@ -54,6 +54,9 @@ Sources/
   AIProvider.swift                   # развилка провайдера (спека 10 §1.1)
   SetupView.swift
   ModelDropdownView.swift
+  ModelListService.swift
+  OverlayTextFit.swift
+  PasteGate.swift                    # гейт верификации цели перед Cmd+V (ADR-0009)
   ShortcutComponents.swift
   RecordingOverlay.swift
   SetupTestHotkeyHarness.swift
@@ -93,15 +96,26 @@ Sources/
 Tests/                               # свой мини-раннер, НЕ XCTest
   TestMain.swift                     # @main OmniFlowTests — вызывает .run() каждого набора
   TestSupport.swift
+  AIProviderTests.swift
   AppContextServiceTests.swift
+  AppSettingsDefaultsTests.swift
   GeminiLiveTranscriptionTests.swift
   GeminiTranscriptionTests.swift
   LLMCooldownManagerTests.swift
+  LiveAudioLevelNormalizerTests.swift
+  LiveFinishDecisionTests.swift
+  LiveTranscriptAccumulatorTests.swift
   ModelConfigurationTests.swift
+  ModelListServiceTests.swift
+  OverlayTextFitterTests.swift
+  PasteGateTests.swift
   PasteboardPolicyTests.swift
-  ShortcutCoreTests.swift
+  PostProcessingFallbackTests.swift
   SemanticVersionTests.swift
+  ShortcutCoreTests.swift
+  SpeechHeuristicsTests.swift
   TranscriptTextCoreTests.swift
+  TranscriptionServiceTests.swift
 Info.plist
 Makefile                             # сборка .app через swiftc, цели: all/check/test/dmg/...
 Resources/                           # AppIcon(.icns), dmg-background
