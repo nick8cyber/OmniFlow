@@ -1161,9 +1161,13 @@ Paste Again внутри окна восстановления совпадал�
    `context_request_timeout_seconds`).
 5. Флаг-файл `is-recording` пишется/удаляется на серийной очереди, содержит float-таймстамп,
    очищается при init/deinit.
-6. Скрытие записи в истории буфера: 4 transient-маркера с пустыми строками; plain-режим
-   при `keepDictationInClipboardHistory`; хвостовой пробел после `.`, `!`, `?`;
-   восстановление клипборда по правилу changeCount §4.9.
+6. Изоляция и скрытие буфера обмена: `.currentHostOnly` + `NSPasteboardItem` +
+   `writeObjects` (без `declareTypes`); 4 transient-маркера с пустыми строками или
+   plain-режим при `keepDictationInClipboardHistory`; пропуск remote Universal
+   Clipboard (`com.apple.is-remote-clipboard` / `com.apple.remote-clipboard*`)
+   до обращения к `pasteboardItems` и пропуск lazy file promises; хвостовой пробел
+   после `.`, `!`, `?`; восстановление клипборда по правилу `changeCount` §4.9
+   и `.currentHostOnly` (ADR-0011).
 7. Regex press-enter совпадает с §4.7; Enter = virtualKey 36; V ищется через UCKeyTranslate
    с fallback 9; вставка ждёт отпускания шортката (25 мс × ≤24 + 0.03 с), Enter после
    paste — 0.08 с.
