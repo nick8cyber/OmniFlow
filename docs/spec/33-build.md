@@ -53,7 +53,7 @@ Dev-иконка — «hammer-on-waveform», чтобы в доке отлича
 `AppIcon-Source.png`, `AppIcon.icns`, `dmg-background.tiff` (+ png/@2x
 исходники), `demo.gif`.
 
-### TEST_PRODUCTION_SOURCES — точный список (26 файлов)
+### TEST_PRODUCTION_SOURCES — точный список (27 файлов)
 
 Компиляция тестов тянет **только** эти продакшн-файлы (UI/AppKit-слой в тесты
 не входит):
@@ -74,6 +74,7 @@ Sources/ModelConfiguration.swift
 Sources/ModelListService.swift
 Sources/OverlayTextFit.swift
 Sources/PasteGate.swift
+Sources/PasteboardPolicy.swift
 Sources/PostProcessingService.swift
 Sources/RealtimeTranscriptBackend.swift
 Sources/RealtimeTranscriptionService.swift
@@ -92,7 +93,7 @@ Sources/ShortcutCore/ShortcutValidation.swift
 `PostProcessingService`/`LiveAudioLevelNormalizer`/`AppSettingsDefaults`
 добавлены сюитами аудита A.)
 
-`TEST_SOURCES = $(shell find Tests -name '*.swift' | LC_ALL=C sort)` (21 файл,
+`TEST_SOURCES = $(shell find Tests -name '*.swift' | LC_ALL=C sort)` (22 файла,
 спека 32).
 
 ---
@@ -273,7 +274,7 @@ codesign --force --options runtime --sign "$(CODESIGN_IDENTITY)" \
 
 - [ ] Переменные: APP_NAME ?= OmniFlow Dev, BUNDLE_ID ?= com.nick8cyber.omniflow.dev, CODESIGN_IDENTITY ?= OmniFlow Dev, ARCH ?= uname -m; экранирование пробела в пути цели
 - [ ] SOURCES = find Sources -name '*.swift' | LC_ALL=C sort
-- [ ] TEST_PRODUCTION_SOURCES — ровно 26 файлов из §1 (без UI-слоя)
+- [ ] TEST_PRODUCTION_SOURCES — ровно 27 файлов из §1 (без UI-слоя)
 - [ ] all: swiftc -parse-as-library -target <arch>-apple-macosx13.0; universal = arm64 + x86_64 + lipo
 - [ ] Бандл: Contents/MacOS + Contents/Resources/AppIcon.icns; plutil -replace: CFBundleName/DisplayName/Executable/Identifier + 3 usage-описания с $(APP_NAME)
 - [ ] codesign --force --options runtime --sign identity --entitlements OmniFlow.entitlements

@@ -1,0 +1,129 @@
+import Foundation
+
+enum PasteboardPolicyTests {
+    static func run() {
+        testDetectsUniversalClipboardMarkers()
+        testShouldSnapshotSkipsRemoteAndDisabled()
+        testShouldSkipLazyPromiseAndRemoteTypes()
+        testTransientMarkerListPreservesAllFourConventions()
+    }
+
+    private static func testDetectsUniversalClipboardMarkers() {
+        expect(
+            PasteboardPolicy.isRemoteClipboard(typeRawValues: ["public.utf8-plain-text", "com.apple.is-remote-clipboard"]),
+            "detects canonical Apple Universal Clipboard marker"
+        )
+        expect(
+            PasteboardPolicy.isRemoteClipboard(typeRawValues: ["com.apple.remote-clipboard"]),
+            "detects com.apple.remote-clipboard marker"
+        )
+        expect(
+            PasteboardPolicy.isRemoteClipboard(typeRawValues: ["com.apple.remote-clipboard.metadata"]),
+            "detects com.apple.remote-clipboard.* prefixed markers"
+        )
+        expect(
+            PasteboardPolicy.isRemoteClipboard(typeRawValues: ["COM.APPLE.IS-REMOTE-CLIPBOARD"]),
+            "matches remote markers case-insensitively"
+        )
+        expect(
+            !PasteboardPolicy.isRemoteClipboard(typeRawValues: ["public.utf8-plain-text", "public.rtf", "public.file-url"]),
+            "local clipboard UTIs are not treated as remote"
+        )
+        expect(
+            !PasteboardPolicy.isRemoteClipboard(typeRawValues: []),
+            "empty clipboard is not treated as remote"
+        )
+    }
+
+    private static func testShouldSnapshotSkipsRemoteAndDisabled() {
+        expect(
+            !PasteboardPolicy.shouldSnapshotClipboard(
+                preserveClipboard: false,
+                pasteboardTypeRawValues: ["public.utf8-plain-text"],
+                itemTypeRawValues: ["public.utf8-plain-text"]
+            ),
+            "preserveClipboard=false disables snapshotting"
+        )
+        expect(
+            !PasteboardPolicy.shouldSnapshotClipboard(
+                preserveClipboard: true,
+                pasteboardTypeRawValues: ["com.apple.is-remote-clipboard", "public.utf8-plain-text"],
+                itemTypeRawValues: []
+            ),
+            "board-level remote marker aborts snapshot before reading pasteboardItems"
+        )
+        expect(
+            !PasteboardPolicy.shouldSnapshotClipboard(
+                preserveClipboard: true,
+                pasteboardTypeRawValues: ["public.utf8-plain-text"],
+                itemTypeRawValues: ["public.utf8-plain-text", "com.apple.is-remote-clipboard"]
+            ),
+            "item-level remote marker aborts snapshot"
+        )
+        expect(
+            PasteboardPolicy.shouldSnapshotClipboard(
+                preserveClipboard: true,
+                pasteboardTypeRawValues: ["public.utf8-plain-text", "public.rtf"],
+                itemTypeRawValues: ["public.utf8-plain-text", "public.rtf"]
+            ),
+            "local clipboard with preserveClipboard=true is snapshotted"
+        )
+        expect(
+            PasteboardPolicy.shouldSnapshotClipboard(
+                preserveClipboard: true,
+                pasteboardTypeRawValues: [],
+                itemTypeRawValues: []
+            ),
+            "empty local clipboard is snapshotted so restore can clear temporary transcript"
+        )
+    }
+
+    private static func testShouldSkipLazyPromiseAndRemoteTypes() {
+        let skipped = [
+            "com.apple.is-remote-clipboard",
+            "com.apple.remote-clipboard",
+            "com.apple.remote-clipboard.source",
+            "com.apple.pasteboard.promised-file-url",
+            "com.apple.pasteboard.promised-file-content-type",
+            "com.apple.pasteboard.promised-custom-item",
+            "com.apple.NSFilePromiseItemMetaData",
+            "Apple files promise pasteboard type",
+            "NSFilesPromisePboardType",
+            "COM.APPLE.PASTEBOARD.PROMISED-FILE-URL"
+        ]
+        for typeRawValue in skipped {
+            expect(
+                PasteboardPolicy.shouldSkipSnapshotType(typeRawValue),
+                "expected '\(typeRawValue)' to be skipped during item snapshot"
+            )
+        }
+
+        let preserved = [
+            "public.utf8-plain-text",
+            "public.rtf",
+            "public.html",
+            "public.png",
+            "public.file-url",
+            "org.nspasteboard.TransientType"
+        ]
+        for typeRawValue in preserved {
+            expect(
+                !PasteboardPolicy.shouldSkipSnapshotType(typeRawValue),
+                "expected local type '\(typeRawValue)' to remain snapshottable"
+            )
+        }
+    }
+
+    private static func testTransientMarkerListPreservesAllFourConventions() {
+        expectEqual(
+            PasteboardPolicy.transientMarkerTypeRawValues,
+            [
+                "org.nspasteboard.TransientType",
+                "org.nspasteboard.ConcealedType",
+                "org.nspasteboard.AutoGeneratedType",
+                "de.petermaurer.TransientPasteboardType"
+            ],
+            "all four nspasteboard transient markers must stay intact"
+        )
+    }
+}

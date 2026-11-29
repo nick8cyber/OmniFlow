@@ -28,6 +28,7 @@ TEST_PRODUCTION_SOURCES = \
 	Sources/ModelListService.swift \
 	Sources/OverlayTextFit.swift \
 	Sources/PasteGate.swift \
+	Sources/PasteboardPolicy.swift \
 	Sources/PostProcessingService.swift \
 	Sources/RealtimeTranscriptBackend.swift \
 	Sources/RealtimeTranscriptionService.swift \

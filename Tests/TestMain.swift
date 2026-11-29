@@ -3,6 +3,7 @@ struct OmniFlowTests {
     static func main() {
         OverlayTextFitterTests.run()
         PasteGateTests.run()
+        PasteboardPolicyTests.run()
         AIProviderTests.run()
         AppContextServiceTests.run()
         AppSettingsDefaultsTests.run()
