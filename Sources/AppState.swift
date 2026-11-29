@@ -805,14 +805,16 @@ final class AppState: ObservableObject, @unchecked Sendable {
         restartHotkeyMonitoring()
     }
 
+    private var activeManualEditModeModifier: ShortcutModifiers? {
+        guard isCommandModeEnabled, commandModeStyle == .manual else { return nil }
+        return commandModeManualModifier.shortcutModifier
+    }
+
     private var activeShortcutConfiguration: ShortcutConfiguration {
-        let permitted: ShortcutModifiers = (isCommandModeEnabled && commandModeStyle == .manual)
-            ? commandModeManualModifier.shortcutModifier
-            : []
         return ShortcutConfiguration(hold: holdShortcut,
                                      toggle: toggleShortcut,
                                      copyAgain: copyAgainShortcut,
-                                     permittedAdditionalExactMatchModifiers: permitted)
+                                     permittedAdditionalExactMatchModifiers: activeManualEditModeModifier ?? [])
     }
 
     // MARK: Shortcut status / validation
@@ -858,25 +860,10 @@ final class AppState: ObservableObject, @unchecked Sendable {
     }
 
     private func commandModeManualModifierCollisionMessage(for modifier: CommandModeManualModifier) -> String? {
-        func collisionMessage(_ binding: ShortcutBinding, noun: String) -> String? {
-            guard binding.kind == .modifierKey,
-                  let bindingModifier = ShortcutBinding.modifier(forKeyCode: binding.keyCode),
-                  bindingModifier == modifier.shortcutModifier else { return nil }
-            if binding.modifiers == modifier.shortcutModifier {
-                return "That modifier is already \(noun)."
-            }
-            return "That modifier is already part of \(noun)."
-        }
-        if hasEnabledHoldShortcut, let message = collisionMessage(holdShortcut, noun: "the hold shortcut") {
-            return message
-        }
-        if hasEnabledToggleShortcut, let message = collisionMessage(toggleShortcut, noun: "the tap shortcut") {
-            return message
-        }
-        if !copyAgainShortcut.isDisabled, let message = collisionMessage(copyAgainShortcut, noun: "the Paste Again shortcut") {
-            return message
-        }
-        return nil
+        ShortcutValidation.manualEditModeModifierCollision(for: modifier.shortcutModifier,
+                                                           hold: holdShortcut,
+                                                           toggle: toggleShortcut,
+                                                           copyAgain: copyAgainShortcut)
     }
 
     @discardableResult
@@ -899,46 +886,28 @@ final class AppState: ObservableObject, @unchecked Sendable {
 
     @discardableResult
     func setShortcut(_ binding: ShortcutBinding, for role: ShortcutRole) -> String? {
-        let message: String?
+        if let message = ShortcutValidation.validateAssignment(
+            binding,
+            for: role,
+            hold: holdShortcut,
+            toggle: toggleShortcut,
+            copyAgain: copyAgainShortcut,
+            activeManualEditModeModifier: activeManualEditModeModifier) {
+            return message
+        }
         switch role {
         case .hold:
-            if binding.conflicts(with: toggleShortcut) {
-                return "Hold and tap shortcuts must be distinct."
-            }
-            if binding.conflicts(with: copyAgainShortcut) {
-                return "This shortcut is already used by Paste Again."
-            }
             holdShortcut = binding
             if binding.isCustom { savedHoldCustomShortcut = binding }
-            message = nil
         case .toggle:
-            if binding.conflicts(with: holdShortcut) {
-                return "Hold and tap shortcuts must be distinct."
-            }
-            if binding.conflicts(with: copyAgainShortcut) {
-                return "This shortcut is already used by Paste Again."
-            }
             toggleShortcut = binding
             if binding.isCustom { savedToggleCustomShortcut = binding }
-            message = nil
         case .copyAgain:
-            if binding.conflicts(with: holdShortcut) {
-                return "Paste Again cannot share a shortcut with Hold to Talk."
-            }
-            if binding.conflicts(with: toggleShortcut) {
-                return "Paste Again cannot share a shortcut with Tap to Toggle."
-            }
-            if binding.kind == .modifierKey,
-               let bindingModifier = ShortcutBinding.modifier(forKeyCode: binding.keyCode),
-               bindingModifier == commandModeManualModifier.shortcutModifier {
-                return "Paste Again cannot share the Edit Mode modifier."
-            }
             copyAgainShortcut = binding
             if binding.isCustom { savedCopyAgainCustomShortcut = binding }
-            message = nil
         }
         restartHotkeyMonitoring()
-        return message
+        return nil
     }
 
     // MARK: Trigger handling
