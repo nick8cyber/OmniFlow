@@ -26,27 +26,42 @@ struct ShortcutInputState: Equatable {
 
     func hasPressedShortcutInputs(configuration: ShortcutConfiguration) -> Bool {
         let bindings = [configuration.hold, configuration.toggle, configuration.copyAgain]
-        for binding in bindings where binding.kind == .key && pressedKeyCodes.contains(binding.keyCode) {
-            return true
-        }
         let permittedCodes = ShortcutBinding.matchingModifierKeyCodes(
             for: configuration.permittedAdditionalExactMatchModifiers)
         for binding in bindings {
             guard !binding.isDisabled else { continue }
-            let referencesModifiers: Bool
-            if let exact = binding.exactModifierKeyCodes {
-                referencesModifiers = !exact.isDisjoint(with: pressedModifierKeyCodes)
-                    || !permittedCodes.isDisjoint(with: pressedModifierKeyCodes)
-            } else {
-                referencesModifiers = !binding.modifiers.intersection(currentModifiers).isEmpty
+            if !permittedCodes.isDisjoint(with: pressedModifierKeyCodes) {
+                return true
             }
-            guard referencesModifiers else { continue }
-            if binding.kind == .modifierKey {
+            switch binding.kind {
+            case .key:
+                if pressedKeyCodes.contains(binding.keyCode) {
+                    return true
+                }
+                if let exact = binding.exactModifierKeyCodes {
+                    if !exact.isDisjoint(with: pressedModifierKeyCodes) {
+                        return true
+                    }
+                } else if !binding.modifiers.intersection(currentModifiers).isEmpty {
+                    return true
+                }
+            case .modifierKey:
                 if pressedModifierKeyCodes.contains(binding.keyCode) {
                     return true
                 }
-            } else {
-                return true
+                if let exact = binding.exactModifierKeyCodes {
+                    if !exact.isDisjoint(with: pressedModifierKeyCodes) {
+                        return true
+                    }
+                } else {
+                    let primaryModifier = ShortcutBinding.modifier(forKeyCode: binding.keyCode) ?? []
+                    let accompanyingModifiers = binding.modifiers.subtracting(primaryModifier)
+                    if !accompanyingModifiers.intersection(currentModifiers).isEmpty {
+                        return true
+                    }
+                }
+            case .disabled:
+                break
             }
         }
         return false

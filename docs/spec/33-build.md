@@ -53,28 +53,38 @@ Dev-иконка — «hammer-on-waveform», чтобы в доке отлича
 `AppIcon-Source.png`, `AppIcon.icns`, `dmg-background.tiff` (+ png/@2x
 исходники), `demo.gif`.
 
-### TEST_PRODUCTION_SOURCES — точный список (16 файлов)
+### TEST_PRODUCTION_SOURCES — точный список (26 файлов)
 
 Компиляция тестов тянет **только** эти продакшн-файлы (UI/AppKit-слой в тесты
 не входит):
 
 ```
+Sources/AIProvider.swift
 Sources/AppContextService.swift
 Sources/AppName.swift
 Sources/AppSettingsDefaults.swift
 Sources/GeminiLiveTranscription.swift
+Sources/GeminiLiveTranscriptionService.swift
 Sources/GeminiTranscription.swift
 Sources/LLMAPITransport.swift
 Sources/LLMCooldownManager.swift
 Sources/LiveAudioLevelNormalizer.swift
+Sources/LiveTranscriptAccumulator.swift
 Sources/ModelConfiguration.swift
+Sources/ModelListService.swift
+Sources/OverlayTextFit.swift
+Sources/PasteGate.swift
 Sources/PostProcessingService.swift
+Sources/RealtimeTranscriptBackend.swift
+Sources/RealtimeTranscriptionService.swift
 Sources/SemanticVersion.swift
+Sources/SpeechHeuristics.swift
 Sources/TranscriptTextCore.swift
 Sources/TranscriptionService.swift
 Sources/ShortcutCore/DictationShortcutSessionController.swift
 Sources/ShortcutCore/ShortcutMatcher.swift
 Sources/ShortcutCore/ShortcutModels.swift
+Sources/ShortcutCore/ShortcutValidation.swift
 ```
 
 (`UpdateManager.swift` исключён из тестовой компоновки — он тянет AppKit ради
@@ -82,7 +92,7 @@ Sources/ShortcutCore/ShortcutModels.swift
 `PostProcessingService`/`LiveAudioLevelNormalizer`/`AppSettingsDefaults`
 добавлены сюитами аудита A.)
 
-`TEST_SOURCES = $(shell find Tests -name '*.swift' | LC_ALL=C sort)` (14 файлов,
+`TEST_SOURCES = $(shell find Tests -name '*.swift' | LC_ALL=C sort)` (21 файл,
 спека 32).
 
 ---
@@ -263,7 +273,7 @@ codesign --force --options runtime --sign "$(CODESIGN_IDENTITY)" \
 
 - [ ] Переменные: APP_NAME ?= OmniFlow Dev, BUNDLE_ID ?= com.nick8cyber.omniflow.dev, CODESIGN_IDENTITY ?= OmniFlow Dev, ARCH ?= uname -m; экранирование пробела в пути цели
 - [ ] SOURCES = find Sources -name '*.swift' | LC_ALL=C sort
-- [ ] TEST_PRODUCTION_SOURCES — ровно 13 файлов из §1 (без UI-слоя)
+- [ ] TEST_PRODUCTION_SOURCES — ровно 26 файлов из §1 (без UI-слоя)
 - [ ] all: swiftc -parse-as-library -target <arch>-apple-macosx13.0; universal = arm64 + x86_64 + lipo
 - [ ] Бандл: Contents/MacOS + Contents/Resources/AppIcon.icns; plutil -replace: CFBundleName/DisplayName/Executable/Identifier + 3 usage-описания с $(APP_NAME)
 - [ ] codesign --force --options runtime --sign identity --entitlements OmniFlow.entitlements

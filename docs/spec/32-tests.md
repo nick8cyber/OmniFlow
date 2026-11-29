@@ -111,8 +111,9 @@ enum TestSupport {
 
 ## 3. ShortcutCoreTests (спека шорткатов)
 
-`run()` вызывает 13 тестов. Используют чистое ядро: `ShortcutMatcher.reduce(state:event:configuration:)`
-→ `(state, emittedEvents, consumeDecision)`, `ShortcutBinding`,
+`run()` вызывает 17 тестов. Используют чистое ядро: `ShortcutMatcher.reduce(state:event:configuration:)`
+→ `(state, emittedEvents, consumeDecision)`, `ShortcutInputState.hasPressedShortcutInputs(configuration:)`,
+`ShortcutBinding`, `ShortcutValidation`,
 `DictationShortcutSessionController.handle(event:isTranscribing:)`.
 События: `.modifierChanged(keyCode:isDown:)`, `.keyChanged(keyCode:isDown:isRepeat:)`,
 `.backendReset`. Константы клавиш: 63 = Fn, 61 = Right Option, 58 = Left Option,
@@ -161,6 +162,29 @@ enum TestSupport {
     (режим не гаснет); `activeMode == .toggle`; `.copyAgainTriggered` → nil.
     Плюс ручное API: `beginManual(mode: .hold)` → activeMode .hold;
     `forceToggleMode()` → .toggle; `reset()` → nil и `toggleStopArmed == false`.
+14. **testPasteAgainEditModeModifierValidation** — `ShortcutValidation.validateAssignment`:
+    при `activeManualEditModeModifier == nil` (Edit Mode выкл. или Automatic)
+    `Right Option`, составной `Option + Right Shift` и `Option + F5` разрешены для
+    `Paste Again`; при `.option` — все они отклоняются с
+    `"Paste Again cannot share the Edit Mode modifier."` (тогда как `F5` или при
+    `.shift` разрешены); конфликты `hold`/`toggle`/`copyAgain` проверяются в любом
+    режиме.
+15. **testManualEditModeModifierCollisionMessages** — `ShortcutValidation.manualEditModeModifierCollision`:
+    голый пресет `Right Option` (`modifiers: []`) против `.option` →
+    `"That modifier is already the Paste Again shortcut."`; составные
+    `Right Option + Cmd`, `defaultToggle` (`Cmd + Fn`), `Option + Right Shift` и
+    `Option + F5` → `"That modifier is already part of ..."`; disabled → `nil`.
+16. **testHasPressedShortcutInputsDetectsBareModifierPresets** — конфигурация с
+    `hold = .defaultHold` (`Fn`) и `copyAgain = Right Option`: зажатие `Right Option`
+    (61) или `Fn` (63) → `true`, отпускание → `false`; несвязанный `Left Option` (58) → `false`.
+17. **testHasPressedShortcutInputsCompositeAndManualEditModeModifiers** — составной
+    `.modifierKey` без exact (`defaultToggle` = `Cmd + Fn`): отпускание `Fn` при зажатом
+    `Cmd` → `true`; составной `.modifierKey` с exact (`Option + Right Shift` `[58, 60]`):
+    удержание `Left Option` → `true`, чужой `Right Option` (61) → `false`; голый
+    side-specific `Right Option` с `modifiers: [.option]` не реагирует на `Left Option`
+    (58); с `permittedAdditionalExactMatchModifiers: [.option]` при `hold = Fn` удержание
+    `Left`/`Right Option` после отпускания `Fn` → `true`, а на полностью disabled
+    конфигурации → `false`.
 
 ---
 
@@ -527,7 +551,7 @@ Translate (`translateVerbatim`, spec 11 §4.7):
 | Сьют | Тестирует (продакшн) | Спека |
 |---|---|---|
 | `SemanticVersionTests` | `Sources/SemanticVersion.swift` | 31 |
-| `ShortcutCoreTests` | `Sources/ShortcutCore/` (ShortcutMatcher, ShortcutModels, DictationShortcutSessionController, ShortcutBinding) | 2x (шорткаты) |
+| `ShortcutCoreTests` | `Sources/ShortcutCore/` (ShortcutMatcher, ShortcutModels, DictationShortcutSessionController, ShortcutValidation, ShortcutBinding) | 2x (шорткаты) |
 | `TranscriptTextCoreTests` | `Sources/TranscriptTextCore.swift` | 2x |
 | `ModelConfigurationTests` | `Sources/ModelConfiguration.swift` | 2x |
 | `AppContextServiceTests` | `Sources/AppContextService.swift` (+ModelConfiguration) | 2x |
@@ -548,7 +572,7 @@ Translate (`translateVerbatim`, spec 11 §4.7):
 - [ ] TestSupport: expect / expectEqual / expectApproximatelyEqual (accuracy 1e-6) на fatalError c #filePath/#line
 - [ ] Каждый сьют — enum со static run() и приватными test-функциями
 - [ ] SemanticVersion: 4 теста §2, включая каноническую цепочку prerelease
-- [ ] ShortcutCore: 13 тестов §3 — lifecycle bare-Fn, specificity, side-specific Right Option, exact-modifier (прямые + через reducer), repeat-guard, copyAgain leading edge, backendReset, миграция/id, конфликты, 3 lifecycle контроллера
+- [ ] ShortcutCore: 17 тестов §3 — lifecycle bare-Fn, specificity, side-specific Right Option, exact-modifier (прямые + через reducer), repeat-guard, copyAgain leading edge, backendReset, миграция/id, конфликты, 3 lifecycle контроллера, валидация `Paste Again`/Edit Mode (`ShortcutValidation`), `hasPressedShortcutInputs` (голые/составные `.modifierKey` и `permittedAdditionalExactMatchModifiers`)
 - [ ] TranscriptTextCore: 9 тестов §4 — парсер JSON/fallback/invalid, подавление галлюцинаций по no_speech_prob, санитайзеры трёх режимов, instruction guard (5 кейсов), press-enter парсер (regex 00 §4.7, 9 кейсов)
 - [ ] ModelConfiguration: алиасы, стабильные конфиги (4096/low/none), целостность списков, stripThinkTags
 - [ ] AppContextService: summary = первые 2 предложения для Qwen, strip <think>, no-op для не-Qwen, отсутствие deprecated моделей, reasoning off
