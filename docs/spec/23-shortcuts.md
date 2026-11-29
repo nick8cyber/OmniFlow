@@ -1,6 +1,6 @@
 # Спецификация 23 — Шорткаты: модель, матчер, FSM-сессия, глобальный/локальный бэкенды, системные датчики
 
-Референс: `Sources/ShortcutCore/ShortcutModels.swift`, `Sources/ShortcutCore/ShortcutMatcher.swift`, `Sources/ShortcutCore/DictationShortcutSessionController.swift`, `Sources/ShortcutBinding.swift`, `Sources/HotkeyManager.swift`, `Sources/GlobalShortcutBackend.swift`, `Sources/LocalShortcutCaptureBackend.swift`, `Sources/ModifierKeyEventState.swift`, `Sources/SystemAudioStatus.swift`, `Sources/NetworkMonitor.swift`. Хранение и конфликты: `Sources/AppState.swift`.
+Референс: `Sources/ShortcutCore/ShortcutModels.swift`, `Sources/ShortcutCore/ShortcutMatcher.swift`, `Sources/ShortcutCore/DictationShortcutSessionController.swift`, `Sources/ShortcutCore/ShortcutValidation.swift`, `Sources/ShortcutBinding.swift`, `Sources/HotkeyManager.swift`, `Sources/GlobalShortcutBackend.swift`, `Sources/LocalShortcutCaptureBackend.swift`, `Sources/ModifierKeyEventState.swift`, `Sources/SystemAudioStatus.swift`, `Sources/NetworkMonitor.swift`. Хранение и конфликты: `Sources/AppState.swift`.
 
 Архитектурный принцип: **матчер — чистый редьюсер** (без I/O), бэкенды превращают ОС-события в `ShortcutInputEvent`, контроллер сессии превращает `ShortcutEvent` в действия записи. Это позволяет тестировать логику без эвентов (см. `32-tests.md`, `SetupTestHotkeyHarness.swift`).
 
@@ -263,9 +263,10 @@ struct ShortcutInputState: Equatable {
 
 ### 3.6 `hasPressedShortcutInputs(configuration:)`
 
-Используется AppState, чтобы понять, держит ли пользователь «свой» ввод (например, при выходе/сбросе). true, если:
-- любой зажатый keyCode — primary-код hold/toggle/copyAgain kind `.key`;
-- ИЛИ любой из hold/toggle/copyAgain «referencesPressedModifiers»: есть точные коды → пересечение с зажатыми модификаторами, либо пересечение кодов разрешённых дополнительных модификаторов (`matchingModifierKeyCodes(for: permittedAdditional)`); без точных кодов → пересечение логических модификаторов с `currentModifiers`; для `.modifierKey` дополнительно — зажат его primary-код.
+Используется AppState (`performAfterShortcutReleased`), чтобы дождаться отпускания всех клавиш шортката перед `Cmd+V`. Отключённые (`isDisabled`) биндинги пропускаются. Для каждого включённого биндинга (`hold`, `toggle`, `copyAgain`) возвращает `true`, если:
+- `pressedModifierKeyCodes` пересекается с `matchingModifierKeyCodes(for: configuration.permittedAdditionalExactMatchModifiers)` (удерживается активный модификатор Manual Edit Mode);
+- для `.key`: `pressedKeyCodes.contains(binding.keyCode)`, ИЛИ (если заданы `exactModifierKeyCodes` — пересечение с `pressedModifierKeyCodes`, иначе — пересечение `binding.modifiers` с `currentModifiers`);
+- для `.modifierKey`: `pressedModifierKeyCodes.contains(binding.keyCode)`, ИЛИ (если заданы `exactModifierKeyCodes` — пересечение с `pressedModifierKeyCodes`, иначе — пересечение `binding.modifiers.subtracting(primaryModifier)` с `currentModifiers`, чтобы сопутствующие модификаторы вроде `Cmd` в `Cmd + Fn` удерживали ожидание, а голый side-specific пресет не реагировал на противоположную сторону).
 
 ---
 
@@ -321,16 +322,16 @@ final class DictationShortcutSessionController {
 
 ### 5.2 Тексты ошибок `AppState.setShortcut(_ binding:for role:) -> String?`
 
-Порядок проверок (binding сначала `normalizedForStorageMigration()`):
+Чистая логика вынесена в `ShortcutValidation` (`validateAssignment` и `manualEditModeModifierCollision`). Порядок проверок:
 1. hold↔toggle: `"Hold and tap shortcuts must be distinct."`
 2. hold/toggle↔copyAgain: `"This shortcut is already used by Paste Again."`
 3. copyAgain↔hold: `"Paste Again cannot share a shortcut with Hold to Talk."`
 4. copyAgain↔toggle: `"Paste Again cannot share a shortcut with Tap to Toggle."`
-5. copyAgain vs command-режим (manual, `bindingCollides`): `"Paste Again cannot share the Edit Mode modifier."`
+5. copyAgain vs command-режим (**только** при `isCommandModeEnabled && commandModeStyle == .manual`, т.е. `activeManualEditModeModifier != nil`, по всем модификаторам из `effectiveModifiers(for:)`): `"Paste Again cannot share the Edit Mode modifier."`
 
 Успех: если `binding.isCustom` — сохранить в `saved<Role>CustomShortcut`; присвоить роль; вернуть nil.
 
-Дополнительная валидация command-режима (`commandModeManualModifierCollisionMessage`): `"That modifier is already part of the hold shortcut."` / `…tap shortcut.` / `…Paste Again shortcut.`; для modifier-only биндингов (идентичность в keyCode): `"That modifier is already the hold shortcut."` / `…the tap shortcut.` / `…the Paste Again shortcut.`
+Дополнительная валидация command-режима (`commandModeManualModifierCollisionMessage` → `ShortcutValidation.manualEditModeModifierCollision`): проверяет `effectiveModifiers(for:)` (`binding.modifiers ∪ modifiers(for: exactModifierKeyCodes) ∪ primaryModifier` для `.modifierKey`); если `kind == .modifierKey && effectiveModifiers == modifier` (включая голые пресеты вроде `Right Option` с `modifiers: []`) → `"That modifier is already the hold shortcut."` / `…the tap shortcut.` / `…the Paste Again shortcut.`; для `.key` и многомодификаторных `.modifierKey` биндингов → `"That modifier is already part of the hold shortcut."` / `…tap shortcut.` / `…Paste Again shortcut.`
 
 Хранение: каждое из `hold_shortcut`, `toggle_shortcut`, `copy_again_shortcut`, `saved_hold_custom_shortcut`, `saved_toggle_custom_shortcut`, `saved_copy_again_custom_shortcut` — JSON `ShortcutBinding` в UserDefaults (legacy-ключ `hotkey_option` — строка пресета).
 
@@ -517,7 +518,7 @@ final class NetworkMonitor {
 - [ ] `ShortcutMatcher.reduce` — чистый: 4 типа событий; consume «до ИЛИ после» изменения состояния; snapshot-consume только при наличии событий; repeat не меняет состояние; сортировка активаций по убыванию / деактиваций по возрастанию specificity; copyAgain — leading edge only; backendReset всегда passthrough.
 - [ ] Exact-матч по группам синонимов с `permittedAdditionalExactMatchModifiers`.
 - [ ] FSM `DictationShortcutSessionController`: все переходы раздела 4.1, включая `switchedToToggle`, arm-механику toggle-stop и блокировку старта при `isTranscribing`; `beginManual/forceToggleMode/reset`.
-- [ ] Конфликты: перебор 2^9 подмножеств; тексты ошибок setShortcut и command-mode дословно.
+- [ ] Конфликты: перебор 2^9 подмножеств; валидация назначения и коллизий в `ShortcutValidation` (manual-mode гейт + `effectiveModifiers`), тексты ошибок `setShortcut` и command-mode дословно; `hasPressedShortcutInputs` учитывает голые/составные `.modifierKey` и `permittedAdditionalExactMatchModifiers`.
 - [ ] `GlobalShortcutBackend`: session tap, headInsert, defaultTap, маска flagsChanged|keyDown|keyUp, run loop source на main, tapEnable, авто-re-enable с backendReset и пере-read Fn; Escape через keyCode 53 без repeat; keyDown/keyUp = snapshot + keyChanged, consume = OR.
 - [ ] `ModifierKeyEventState`: NX_DEVICEL*-маски, доверенный Fn (сидирование из `NSEvent.modifierFlags`), fnKeyCode 63.
 - [ ] `HotkeyManager` — фасад: start/stop, прокидывание событий и Esc, сброс inputState при ошибке.

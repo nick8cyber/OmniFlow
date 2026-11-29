@@ -72,6 +72,7 @@
 | `Sources/ShortcutBinding.swift` | `enum CommandModeStyle`, `enum CommandModeManualModifier`, конвертация `NSEvent` → `ShortcutBinding` (`from(event:pressedModifierKeyCodes:)`, `fromModifierKeyCode(_:pressedModifierKeyCodes:allowBareModifier:)`), таблицы имён клавиш (`modifierKeyNames`, `specialKeyNames`, `functionKeyNames`). | AppKit, `ShortcutBinding` |
 | `Sources/ShortcutCore/ShortcutMatcher.swift` | Чистый редьюсер ввода: `enum ShortcutMatcher.reduce(state:event:configuration:) -> ShortcutMatchResult`, типы `ShortcutInputEvent`, `ShortcutConsumeDecision`, `ShortcutInputState`, `ShortcutMatchResult`. Покрыт тестами (`ShortcutCoreTests`). | Foundation |
 | `Sources/ShortcutCore/DictationShortcutSessionController.swift` | `final class DictationShortcutSessionController` — конечный автомат dictation-сессии поверх `ShortcutEvent` → `DictationShortcutAction` (`.start(mode)` / `.stop` / `.switchedToToggle`). Покрыт тестами. | Foundation |
+| `Sources/ShortcutCore/ShortcutValidation.swift` | `enum ShortcutValidation` — чистая валидация назначения шорткатов и коллизий модификатора manual Edit Mode (`validateAssignment`, `manualEditModeModifierCollision`, `effectiveModifiers`). Покрыт тестами (`ShortcutCoreTests`). | Foundation |
 | `Sources/HotkeyManager.swift` | `final class HotkeyManager` — фасад: держит `ShortcutInputState`, проксирует события `GlobalShortcutBackend` в `ShortcutMatcher`, публикует `ShortcutEvent`; обрабатывает Esc (`onEscapeKeyPressed`). | `GlobalShortcutBackend`, `ShortcutMatcher` |
 | `Sources/GlobalShortcutBackend.swift` | `final class GlobalShortcutBackend` — глобальный CGEventTap (`cgSessionEventTap`, `headInsertEventTap`, `.defaultTap`) на flagsChanged/keyDown/keyUp; consume/passthrough; самовосстановление после `tapDisabledByTimeout/UserInput`; Esc (keyCode 53). Ошибки — `GlobalShortcutBackendError`. | Cocoa, `ModifierKeyEventState` |
 | `Sources/LocalShortcutCaptureBackend.swift` | `final class LocalShortcutCaptureBackend` — локальные `NSEvent`-мониторы (для окна записи шортката в Setup): те же `ShortcutInputEvent`, плюс сырые keyDown (`onKeyDownEvent`). Всегда «поглощает» (`return nil`). | AppKit, `ModifierKeyEventState` |
@@ -669,17 +670,24 @@ Post-processing: `PostProcessingError` (см. 01-contracts) — 429 конвер
   `activeShortcutConfiguration` при manual command mode передаёт
   `permittedAdditionalExactMatchModifiers = commandModeManualModifier.shortcutModifier`;
   `suspendHotkeyMonitoringForShortcutCapture()` / `resumeHotkeyMonitoringAfterShortcutCapture()`.
-- Валидация шорткатов `setShortcut(_:for:) -> String?`: hold/toggle обязаны отличаться
+- Валидация шорткатов `setShortcut(_:for:) -> String?` делегирует в
+  `ShortcutValidation.validateAssignment`: hold/toggle обязаны отличаться
   (`"Hold and tap shortcuts must be distinct."`); пересечение с copyAgain —
   `"This shortcut is already used by Paste Again."`; copyAgain против hold/toggle —
   `"Paste Again cannot share a shortcut with Hold to Talk."` /
   `"...with Tap to Toggle."`; коллизия с manual-модификатором —
-  `"Paste Again cannot share the Edit Mode modifier."`; кастомные биндинги
+  `"Paste Again cannot share the Edit Mode modifier."` (проверяется **только** при
+  `isCommandModeEnabled && commandModeStyle == .manual` по всем эффективным
+  модификаторам `effectiveModifiers(for:)`, включая `.key`, составные
+  `.modifierKey` и голые пресеты с `modifiers: []`); кастомные биндинги
   запоминаются в saved*-поля. Аналогичные сеттеры command mode:
   `setCommandModeEnabled(_:)`, `setCommandModeStyle(_:)`,
   `setCommandModeManualModifier(_:)` — всегда коммитят, затем возвращают сообщение
-  коллизии (`commandModeManualModifierCollisionMessage`, строки: `"That modifier is
-  already part of the hold shortcut."`, `"...the tap shortcut."`,
+  коллизии (`commandModeManualModifierCollisionMessage` делегирует в
+  `ShortcutValidation.manualEditModeModifierCollision`, проверяя
+  `effectiveModifiers(for:)`, в том числе `.key`, составные `.modifierKey` и
+  голые пресеты с `modifiers: []`; строки: `"That modifier is already
+  part of the hold shortcut."`, `"...the tap shortcut."`,
   `"...the Paste Again shortcut."`, `"That modifier is already the hold shortcut."`,
   `"...the tap shortcut."`, `"...the Paste Again shortcut."`).
 - `shortcutStatusText`: `"Global shortcuts unavailable"` при ошибке мониторинга;

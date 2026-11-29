@@ -53,28 +53,38 @@ Dev-иконка — «hammer-on-waveform», чтобы в доке отлича
 `AppIcon-Source.png`, `AppIcon.icns`, `dmg-background.tiff` (+ png/@2x
 исходники), `demo.gif`.
 
-### TEST_PRODUCTION_SOURCES — точный список (16 файлов)
+### TEST_PRODUCTION_SOURCES — точный список (26 файлов)
 
 Компиляция тестов тянет **только** эти продакшн-файлы (UI/AppKit-слой в тесты
 не входит):
 
 ```
+Sources/AIProvider.swift
 Sources/AppContextService.swift
 Sources/AppName.swift
 Sources/AppSettingsDefaults.swift
 Sources/GeminiLiveTranscription.swift
+Sources/GeminiLiveTranscriptionService.swift
 Sources/GeminiTranscription.swift
 Sources/LLMAPITransport.swift
 Sources/LLMCooldownManager.swift
 Sources/LiveAudioLevelNormalizer.swift
+Sources/LiveTranscriptAccumulator.swift
 Sources/ModelConfiguration.swift
+Sources/ModelListService.swift
+Sources/OverlayTextFit.swift
+Sources/PasteGate.swift
 Sources/PostProcessingService.swift
+Sources/RealtimeTranscriptBackend.swift
+Sources/RealtimeTranscriptionService.swift
 Sources/SemanticVersion.swift
+Sources/SpeechHeuristics.swift
 Sources/TranscriptTextCore.swift
 Sources/TranscriptionService.swift
 Sources/ShortcutCore/DictationShortcutSessionController.swift
 Sources/ShortcutCore/ShortcutMatcher.swift
 Sources/ShortcutCore/ShortcutModels.swift
+Sources/ShortcutCore/ShortcutValidation.swift
 ```
 
 (`UpdateManager.swift` исключён из тестовой компоновки — он тянет AppKit ради

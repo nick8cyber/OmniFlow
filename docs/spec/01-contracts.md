@@ -872,6 +872,25 @@ final class DictationShortcutSessionController {
 }
 ```
 
+### 6.4a `ShortcutCore/ShortcutValidation.swift`
+
+```swift
+enum ShortcutValidation {
+    static func validateAssignment(_ binding: ShortcutBinding,
+                                   for role: ShortcutRole,
+                                   hold: ShortcutBinding,
+                                   toggle: ShortcutBinding,
+                                   copyAgain: ShortcutBinding,
+                                   activeManualEditModeModifier: ShortcutModifiers?) -> String?
+    static func manualEditModeModifierCollision(for modifier: ShortcutModifiers,
+                                                hold: ShortcutBinding,
+                                                toggle: ShortcutBinding,
+                                                copyAgain: ShortcutBinding) -> String?
+}
+```
+
+Проверка `Paste Again` против модификатора Edit Mode срабатывает только при непустом `activeManualEditModeModifier` (`isCommandModeEnabled && commandModeStyle == .manual`); обе функции проверяют полный набор `effectiveModifiers(for:)` (`binding.modifiers`, модификаторы из `exactModifierKeyCodes` и primary-модификатор для `.modifierKey`, включая голые пресеты с `modifiers: []`).
+
 ### 6.5 `HotkeyManager.swift`
 
 ```swift
