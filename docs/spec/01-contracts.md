@@ -89,6 +89,7 @@ Sources/
   UpdateManager.swift
   VocabularyNotificationManager.swift
   TestCaseExporter.swift
+  PasteboardPolicy.swift             # локальная политика pasteboard / Handoff (спека 00 §4.9)
 Tests/                               # свой мини-раннер, НЕ XCTest
   TestMain.swift                     # @main OmniFlowTests — вызывает .run() каждого набора
   TestSupport.swift
@@ -97,6 +98,7 @@ Tests/                               # свой мини-раннер, НЕ XCTe
   GeminiTranscriptionTests.swift
   LLMCooldownManagerTests.swift
   ModelConfigurationTests.swift
+  PasteboardPolicyTests.swift
   ShortcutCoreTests.swift
   SemanticVersionTests.swift
   TranscriptTextCoreTests.swift
@@ -153,19 +155,31 @@ enum AppBuild {
     static var isDevBundle: Bool   // CFBundleName == "OmniFlow Dev"
 }
 
-// private в файле, контракт для имплементатора:
+// Sources/PasteboardPolicy.swift (Foundation-only, покрывается тестами):
+enum PasteboardPolicy {
+    static let remoteClipboardTypeRawValues: [String]
+    static let lazyPromiseTypeRawValues: [String]
+    static let transientMarkerTypeRawValues: [String]
+    static func isRemoteClipboard(typeRawValues: [String]) -> Bool
+    static func shouldSnapshotClipboard(preserveClipboard: Bool,
+                                        pasteboardTypeRawValues: [String],
+                                        itemTypeRawValues: [String]) -> Bool
+    static func shouldSkipSnapshotType(_ rawValue: String) -> Bool
+}
+
+// private в AppState.swift, контракт для имплементатора:
 private struct PreservedPasteboardEntry {          // type + одно из значений
     let type: NSPasteboard.PasteboardType
     let value: Value                               // enum Value { string(String) |
                                                    //   propertyList(Any) | data(Data) }
 }
 private struct PreservedPasteboardItem {
-    init(item: NSPasteboardItem)
+    init(item: NSPasteboardItem)                   // пропускает PasteboardPolicy.shouldSkipSnapshotType
     func makePasteboardItem() -> NSPasteboardItem
 }
 private struct PreservedPasteboardSnapshot {
-    init(pasteboard: NSPasteboard)
-    func restore(to pasteboard: NSPasteboard)
+    init?(pasteboard: NSPasteboard)                // nil для remote clipboard или promise-only содержимого
+    func restore(to pasteboard: NSPasteboard)      // prepareForNewContents(with: .currentHostOnly) + writeObjects
 }
 private struct PendingClipboardRestore {
     let snapshot: PreservedPasteboardSnapshot
