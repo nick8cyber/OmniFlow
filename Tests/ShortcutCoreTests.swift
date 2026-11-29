@@ -18,6 +18,7 @@ enum ShortcutCoreTests {
         testPasteAgainEditModeModifierValidation()
         testManualEditModeModifierCollisionMessages()
         testHasPressedShortcutInputsDetectsBareModifierPresets()
+        testHasPressedShortcutInputsCompositeAndManualEditModeModifiers()
     }
 
     // Key codes used below: 63 Fn, 61 Right Option, 58 Left Option,
@@ -400,6 +401,55 @@ enum ShortcutCoreTests {
                                                   activeManualEditModeModifier: nil),
             "This shortcut is already used by Paste Again.",
             "Toggle assignment must still reject an active Paste Again shortcut")
+
+        let optionRightShift = ShortcutBinding(keyCode: 60,
+                                               keyDisplay: "Right Shift",
+                                               modifiers: [.option, .shift],
+                                               kind: .modifierKey,
+                                               preset: nil,
+                                               exactModifierKeyCodes: [58, 60])
+        expectEqual(
+            ShortcutValidation.validateAssignment(optionRightShift,
+                                                  for: .copyAgain,
+                                                  hold: .defaultHold,
+                                                  toggle: .defaultToggle,
+                                                  copyAgain: .disabled,
+                                                  activeManualEditModeModifier: .option),
+            "Paste Again cannot share the Edit Mode modifier.",
+            "Composite modifier-key binding must collide when its accompanying modifier matches Edit Mode")
+        expectEqual(
+            ShortcutValidation.validateAssignment(optionRightShift,
+                                                  for: .copyAgain,
+                                                  hold: .defaultHold,
+                                                  toggle: .defaultToggle,
+                                                  copyAgain: .disabled,
+                                                  activeManualEditModeModifier: nil),
+            nil as String?,
+            "Composite modifier-key binding must be allowed when manual Edit Mode is inactive")
+
+        let optionF5 = ShortcutBinding(keyCode: 96,
+                                       keyDisplay: "F5",
+                                       modifiers: [.option],
+                                       kind: .key,
+                                       preset: nil)
+        expectEqual(
+            ShortcutValidation.validateAssignment(optionF5,
+                                                  for: .copyAgain,
+                                                  hold: .defaultHold,
+                                                  toggle: .defaultToggle,
+                                                  copyAgain: .disabled,
+                                                  activeManualEditModeModifier: .option),
+            "Paste Again cannot share the Edit Mode modifier.",
+            "Key binding carrying Edit Mode modifier must be rejected when manual Edit Mode is active")
+        expectEqual(
+            ShortcutValidation.validateAssignment(optionF5,
+                                                  for: .copyAgain,
+                                                  hold: .defaultHold,
+                                                  toggle: .defaultToggle,
+                                                  copyAgain: .disabled,
+                                                  activeManualEditModeModifier: nil),
+            nil as String?,
+            "Key binding carrying Option must be allowed when manual Edit Mode is inactive")
     }
 
     // MARK: - 15
@@ -430,6 +480,41 @@ enum ShortcutCoreTests {
                                                                copyAgain: .disabled),
             nil as String?,
             "Disabled Paste Again binding must not collide with manual Edit Mode modifier")
+
+        expectEqual(
+            ShortcutValidation.manualEditModeModifierCollision(for: .command,
+                                                               hold: .defaultHold,
+                                                               toggle: .defaultToggle,
+                                                               copyAgain: .disabled),
+            "That modifier is already part of the tap shortcut.",
+            "Command manual Edit Mode modifier must report partial collision with defaultToggle (Cmd + Fn)")
+
+        let optionRightShift = ShortcutBinding(keyCode: 60,
+                                               keyDisplay: "Right Shift",
+                                               modifiers: [.option, .shift],
+                                               kind: .modifierKey,
+                                               preset: nil,
+                                               exactModifierKeyCodes: [58, 60])
+        expectEqual(
+            ShortcutValidation.manualEditModeModifierCollision(for: .option,
+                                                               hold: .defaultHold,
+                                                               toggle: .defaultToggle,
+                                                               copyAgain: optionRightShift),
+            "That modifier is already part of the Paste Again shortcut.",
+            "Composite modifier Paste Again binding must report partial collision with Option")
+
+        let optionF5 = ShortcutBinding(keyCode: 96,
+                                       keyDisplay: "F5",
+                                       modifiers: [.option],
+                                       kind: .key,
+                                       preset: nil)
+        expectEqual(
+            ShortcutValidation.manualEditModeModifierCollision(for: .option,
+                                                               hold: optionF5,
+                                                               toggle: .defaultToggle,
+                                                               copyAgain: .disabled),
+            "That modifier is already part of the hold shortcut.",
+            "Key hold binding with Option must report partial collision with Option")
     }
 
     // MARK: - 16
@@ -460,5 +545,94 @@ enum ShortcutCoreTests {
         state = reduce(state, .modifierChanged(keyCode: 63, isDown: false), configuration).state
         expect(!state.hasPressedShortcutInputs(configuration: configuration),
                "Released Fn preset must clear hasPressedShortcutInputs")
+    }
+
+    // MARK: - 17
+
+    private static func testHasPressedShortcutInputsCompositeAndManualEditModeModifiers() {
+        let toggleConfig = ShortcutConfiguration(hold: .disabled,
+                                                 toggle: .defaultToggle,
+                                                 copyAgain: .disabled)
+        var state = ShortcutInputState()
+        state = reduce(state, .modifierChanged(keyCode: 55, isDown: true), toggleConfig).state
+        state = reduce(state, .modifierChanged(keyCode: 63, isDown: true), toggleConfig).state
+        state = reduce(state, .modifierChanged(keyCode: 63, isDown: false), toggleConfig).state
+        expect(state.hasPressedShortcutInputs(configuration: toggleConfig),
+               "Releasing Fn while Cmd stays down must keep hasPressedShortcutInputs true for defaultToggle")
+        state = reduce(state, .modifierChanged(keyCode: 55, isDown: false), toggleConfig).state
+        expect(!state.hasPressedShortcutInputs(configuration: toggleConfig),
+               "Releasing Cmd must clear hasPressedShortcutInputs for defaultToggle")
+
+        let optionRightShift = ShortcutBinding(keyCode: 60,
+                                               keyDisplay: "Right Shift",
+                                               modifiers: [.option, .shift],
+                                               kind: .modifierKey,
+                                               preset: nil,
+                                               exactModifierKeyCodes: [58, 60])
+        let compositeExactConfig = ShortcutConfiguration(hold: .disabled,
+                                                         toggle: optionRightShift,
+                                                         copyAgain: .disabled)
+        state = ShortcutInputState()
+        state = reduce(state, .modifierChanged(keyCode: 58, isDown: true), compositeExactConfig).state
+        state = reduce(state, .modifierChanged(keyCode: 60, isDown: true), compositeExactConfig).state
+        state = reduce(state, .modifierChanged(keyCode: 60, isDown: false), compositeExactConfig).state
+        expect(state.hasPressedShortcutInputs(configuration: compositeExactConfig),
+               "Releasing Right Shift while Left Option stays down must keep hasPressedShortcutInputs true")
+        state = reduce(state, .modifierChanged(keyCode: 58, isDown: false), compositeExactConfig).state
+        expect(!state.hasPressedShortcutInputs(configuration: compositeExactConfig),
+               "Releasing Left Option must clear hasPressedShortcutInputs")
+
+        state = reduce(state, .modifierChanged(keyCode: 61, isDown: true), compositeExactConfig).state
+        expect(!state.hasPressedShortcutInputs(configuration: compositeExactConfig),
+               "Wrong-side Right Option must not register as a pressed shortcut input for [58, 60]")
+        state = reduce(state, .modifierChanged(keyCode: 61, isDown: false), compositeExactConfig).state
+
+        let bareRightOptionWithFlag = ShortcutBinding(keyCode: 61,
+                                                      keyDisplay: "Right Option",
+                                                      modifiers: [.option],
+                                                      kind: .modifierKey,
+                                                      preset: nil)
+        let sideSpecificConfig = ShortcutConfiguration(hold: .disabled,
+                                                         toggle: .disabled,
+                                                         copyAgain: bareRightOptionWithFlag)
+        state = reduce(state, .modifierChanged(keyCode: 58, isDown: true), sideSpecificConfig).state
+        expect(!state.hasPressedShortcutInputs(configuration: sideSpecificConfig),
+               "Wrong-side Left Option must not register for bare Right Option with modifiers: [.option]")
+        state = reduce(state, .modifierChanged(keyCode: 58, isDown: false), sideSpecificConfig).state
+        state = reduce(state, .modifierChanged(keyCode: 61, isDown: true), sideSpecificConfig).state
+        expect(state.hasPressedShortcutInputs(configuration: sideSpecificConfig),
+               "Matching Right Option must register for bare Right Option with modifiers: [.option]")
+        state = reduce(state, .modifierChanged(keyCode: 61, isDown: false), sideSpecificConfig).state
+
+        let manualEditConfig = ShortcutConfiguration(hold: .defaultHold,
+                                                     toggle: .disabled,
+                                                     copyAgain: .disabled,
+                                                     permittedAdditionalExactMatchModifiers: [.option])
+        state = ShortcutInputState()
+        state = reduce(state, .modifierChanged(keyCode: 58, isDown: true), manualEditConfig).state
+        state = reduce(state, .modifierChanged(keyCode: 63, isDown: true), manualEditConfig).state
+        state = reduce(state, .modifierChanged(keyCode: 63, isDown: false), manualEditConfig).state
+        expect(state.hasPressedShortcutInputs(configuration: manualEditConfig),
+               "Releasing Fn while Left Option (manual Edit Mode) stays down must keep hasPressedShortcutInputs true")
+        state = reduce(state, .modifierChanged(keyCode: 58, isDown: false), manualEditConfig).state
+        expect(!state.hasPressedShortcutInputs(configuration: manualEditConfig),
+               "Releasing Left Option must clear hasPressedShortcutInputs")
+
+        state = reduce(state, .modifierChanged(keyCode: 61, isDown: true), manualEditConfig).state
+        state = reduce(state, .modifierChanged(keyCode: 63, isDown: true), manualEditConfig).state
+        state = reduce(state, .modifierChanged(keyCode: 63, isDown: false), manualEditConfig).state
+        expect(state.hasPressedShortcutInputs(configuration: manualEditConfig),
+               "Releasing Fn while Right Option (manual Edit Mode) stays down must keep hasPressedShortcutInputs true")
+        state = reduce(state, .modifierChanged(keyCode: 61, isDown: false), manualEditConfig).state
+        expect(!state.hasPressedShortcutInputs(configuration: manualEditConfig),
+               "Releasing Right Option must clear hasPressedShortcutInputs")
+
+        let disabledWithPermitted = ShortcutConfiguration(hold: .disabled,
+                                                          toggle: .disabled,
+                                                          copyAgain: .disabled,
+                                                          permittedAdditionalExactMatchModifiers: [.option])
+        state = reduce(state, .modifierChanged(keyCode: 58, isDown: true), disabledWithPermitted).state
+        expect(!state.hasPressedShortcutInputs(configuration: disabledWithPermitted),
+               "Disabled bindings must ignore permittedAdditionalExactMatchModifiers")
     }
 }

@@ -40,9 +40,7 @@ enum ShortcutValidation {
             // Only collide with the Edit Mode extra modifier when manual Edit Mode is active;
             // in automatic mode or with Edit Mode off that picker is hidden and unused.
             if let manualModifier = activeManualEditModeModifier,
-               binding.kind == .modifierKey,
-               let bindingModifier = ShortcutBinding.modifier(forKeyCode: binding.keyCode),
-               bindingModifier == manualModifier {
+               effectiveModifiers(for: binding).contains(manualModifier) {
                 return "Paste Again cannot share the Edit Mode modifier."
             }
             return nil
@@ -50,17 +48,15 @@ enum ShortcutValidation {
     }
 
     /// Returns a collision description when a manual Edit Mode `modifier` overlaps
-    /// an active modifier-key shortcut binding.
+    /// an active shortcut binding.
     static func manualEditModeModifierCollision(for modifier: ShortcutModifiers,
                                                 hold: ShortcutBinding,
                                                 toggle: ShortcutBinding,
                                                 copyAgain: ShortcutBinding) -> String? {
         func collisionMessage(_ binding: ShortcutBinding, noun: String) -> String? {
-            guard binding.kind == .modifierKey,
-                  let bindingModifier = ShortcutBinding.modifier(forKeyCode: binding.keyCode),
-                  bindingModifier == modifier else { return nil }
-            // Bare modifier presets (e.g. Right Option) store `modifiers: []`.
-            if binding.modifiers.isEmpty || binding.modifiers == modifier {
+            let usedModifiers = effectiveModifiers(for: binding)
+            guard usedModifiers.contains(modifier) else { return nil }
+            if binding.kind == .modifierKey && usedModifiers == modifier {
                 return "That modifier is already \(noun)."
             }
             return "That modifier is already part of \(noun)."
@@ -76,5 +72,18 @@ enum ShortcutValidation {
             return message
         }
         return nil
+    }
+
+    private static func effectiveModifiers(for binding: ShortcutBinding) -> ShortcutModifiers {
+        guard !binding.isDisabled else { return [] }
+        var modifiers = binding.modifiers
+        if let exact = binding.exactModifierKeyCodes {
+            modifiers.formUnion(ShortcutBinding.modifiers(for: exact))
+        }
+        if binding.kind == .modifierKey,
+           let primaryModifier = ShortcutBinding.modifier(forKeyCode: binding.keyCode) {
+            modifiers.insert(primaryModifier)
+        }
+        return modifiers
     }
 }
