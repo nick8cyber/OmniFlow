@@ -450,6 +450,36 @@ enum ShortcutCoreTests {
                                                   activeManualEditModeModifier: nil),
             nil as String?,
             "Key binding carrying Option must be allowed when manual Edit Mode is inactive")
+
+        expectEqual(
+            ShortcutValidation.validateAssignment(rightOption,
+                                                  for: .copyAgain,
+                                                  hold: .defaultHold,
+                                                  toggle: .defaultToggle,
+                                                  copyAgain: .disabled,
+                                                  activeManualEditModeModifier: []),
+            nil as String?,
+            "Empty OptionSet for activeManualEditModeModifier must not collide with Right Option")
+
+        expectEqual(
+            ShortcutValidation.validateAssignment(f5,
+                                                  for: .copyAgain,
+                                                  hold: .defaultHold,
+                                                  toggle: .defaultToggle,
+                                                  copyAgain: .disabled,
+                                                  activeManualEditModeModifier: []),
+            nil as String?,
+            "Empty OptionSet for activeManualEditModeModifier must not collide with F5")
+
+        expectEqual(
+            ShortcutValidation.validateAssignment(rightOption,
+                                                  for: .copyAgain,
+                                                  hold: .defaultHold,
+                                                  toggle: .defaultToggle,
+                                                  copyAgain: .disabled,
+                                                  activeManualEditModeModifier: [.option, .shift]),
+            "Paste Again cannot share the Edit Mode modifier.",
+            "Multi-bit activeManualEditModeModifier must detect overlap with Right Option via disjoint check")
     }
 
     // MARK: - 15
@@ -515,6 +545,22 @@ enum ShortcutCoreTests {
                                                                copyAgain: .disabled),
             "That modifier is already part of the hold shortcut.",
             "Key hold binding with Option must report partial collision with Option")
+
+        expectEqual(
+            ShortcutValidation.manualEditModeModifierCollision(for: [],
+                                                               hold: .defaultHold,
+                                                               toggle: .defaultToggle,
+                                                               copyAgain: rightOption),
+            nil as String?,
+            "Empty OptionSet modifier must never report a collision")
+
+        expectEqual(
+            ShortcutValidation.manualEditModeModifierCollision(for: [.option, .shift],
+                                                               hold: .defaultHold,
+                                                               toggle: .defaultToggle,
+                                                               copyAgain: rightOption),
+            "That modifier is already part of the Paste Again shortcut.",
+            "Multi-bit OptionSet modifier must detect overlap with Right Option as partial collision")
     }
 
     // MARK: - 16

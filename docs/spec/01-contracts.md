@@ -83,6 +83,7 @@ Sources/
     ShortcutModels.swift
     ShortcutMatcher.swift
     DictationShortcutSessionController.swift
+    ShortcutValidation.swift
   KeychainStorage.swift
   NetworkMonitor.swift
   UpdateManager.swift

@@ -40,7 +40,8 @@ enum ShortcutValidation {
             // Only collide with the Edit Mode extra modifier when manual Edit Mode is active;
             // in automatic mode or with Edit Mode off that picker is hidden and unused.
             if let manualModifier = activeManualEditModeModifier,
-               effectiveModifiers(for: binding).contains(manualModifier) {
+               !manualModifier.isEmpty,
+               !effectiveModifiers(for: binding).isDisjoint(with: manualModifier) {
                 return "Paste Again cannot share the Edit Mode modifier."
             }
             return nil
@@ -53,9 +54,10 @@ enum ShortcutValidation {
                                                 hold: ShortcutBinding,
                                                 toggle: ShortcutBinding,
                                                 copyAgain: ShortcutBinding) -> String? {
+        guard !modifier.isEmpty else { return nil }
         func collisionMessage(_ binding: ShortcutBinding, noun: String) -> String? {
             let usedModifiers = effectiveModifiers(for: binding)
-            guard usedModifiers.contains(modifier) else { return nil }
+            guard !usedModifiers.isDisjoint(with: modifier) else { return nil }
             if binding.kind == .modifierKey && usedModifiers == modifier {
                 return "That modifier is already \(noun)."
             }
