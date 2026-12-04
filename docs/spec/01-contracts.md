@@ -70,6 +70,7 @@ Sources/
   GeminiTranscription.swift
   GeminiLiveTranscription.swift
   GeminiLiveTranscriptionService.swift
+  GigaAMLiveTranscriptionService.swift # [new] локальное live-превью 16 kHz PCM16 (спека 10 §8.8, ADR-0013)
   GigaAMModelCatalog.swift           # [new] каталог/манифест/константы GigaAM-v4 (спека 10 §8, 22 §4a)
   GigaAMMelExtractor.swift           # [new] WAV → log-mel [1, 64, 2999] (спека 10 §8.3)
   GigaAMTokenizer.swift              # [new] tokens.json → текст (спека 10 §8.6)
@@ -108,6 +109,7 @@ Tests/                               # свой мини-раннер, НЕ XCTe
   AppSettingsDefaultsTests.swift
   GeminiLiveTranscriptionTests.swift
   GeminiTranscriptionTests.swift
+  GigaAMLiveTranscriptionTests.swift # [new] детерминированные тесты локального live-превью GigaAM (спека 32 §12c)
   GigaAMTests.swift                  # [new] детерминированные тесты GigaAM без сети и весов (спека 32 §12b)
   LLMCooldownManagerTests.swift
   LiveAudioLevelNormalizerTests.swift
@@ -230,6 +232,13 @@ enum AppBuild {
     static var isDevBundle: Bool   // CFBundleName == "OmniFlow Dev"
 }
 
+// Sources/AppSettingsDefaults.swift (Foundation-only, покрывается тестами):
+enum AppSettingsDefaults {
+    static let commandModeEnabled = false
+    static let commandModeManualModifierRawValue = "option"
+    static let onDeviceLivePreviewEnabled = true   // [new] ADR-0013; дефолт "on_device_live_preview_enabled"
+}
+
 // Sources/PasteboardPolicy.swift (Foundation-only, покрывается тестами):
 enum PasteboardPolicy {
     static let remoteClipboardTypeRawValues: [String]
@@ -305,10 +314,11 @@ final class AppState: ObservableObject, @unchecked Sendable {
     func makeTranscriptionService() throws -> TranscriptionService
                                      // передаёт geminiTranscriptionMode и gigaAMComputeMode [new]
 
-    // MARK: Провайдер и локальная модель (ADR-0006/0012)
+    // MARK: Провайдер и локальная модель (ADR-0006/0012/0013)
     @Published var aiProvider: AIProvider                  // "ai_provider"
     @Published var onDeviceLLMBackend: OnDeviceLLMBackend  // [new] "on_device_llm_backend", дефолт .none
     @Published var gigaAMComputeMode: GigaAMComputeMode    // [new] "gigaam_compute_mode", дефолт .cpuExact
+    @Published var onDeviceLivePreviewEnabled: Bool        // [new] "on_device_live_preview_enabled", дефолт AppSettingsDefaults.onDeviceLivePreviewEnabled (true)
     let gigaAMModelManager: GigaAMModelManager             // [new] состояние установки весов
     var hasLLMBackend: Bool { get }                        // [new] = aiProvider.hasLLMBackend(onDeviceLLMBackend:)
     func setAIProvider(_ provider: AIProvider)             // уход с .onDevice → GigaAMModelRuntime.shared.unload() [new]
@@ -407,7 +417,8 @@ private static func sessionNeedsLLMContext(intent: SessionIntent,
     hasLLMBackend: Bool) -> Bool     // параметр hasLLMBackend [new]: false → false
 
 private static func resolveRawTranscript(realtimeService: (any RealtimeTranscriptBackend)?,
-    fileService: TranscriptionService, fileURL: URL) async throws -> String
+    fileService: TranscriptionService, fileURL: URL, peakAudioLevel: Float) async throws -> String
+                                     // если !realtimeService.providesFinalTranscript → cancel() и сразу fileService.transcribe [new]
 
 private static func parseTranscriptCommands(from transcript: String,
     pressEnterCommandEnabled: Bool) -> TranscriptCommandParsingResult
@@ -461,15 +472,26 @@ enum AudioRecorderError: LocalizedError {
     var errorDescription: String? { get }
 }
 
+final class LockedConverterCache {
+    func reset()
+    /// Переиспользует кэшированный конвертер ТОЛЬКО при совпадении И inputFormat, И outputFormat [new]:
+    /// `converter.inputFormat == sourceFormat && converter.outputFormat == target`
+    func get(matching sourceFormat: AVAudioFormat, target: AVAudioFormat) -> AVAudioConverter?
+}
+
 final class AudioRecorder: NSObject, ObservableObject, AVCaptureAudioDataOutputSampleBufferDelegate {
     @Published var isRecording: Bool
     @Published var audioLevel: Float                  // 0…1, нормализованный, main queue
     var onRecordingReady: (() -> Void)?               // первый не-тихий буфер, main
     var onRecordingFailure: ((Error) -> Void)?        // ровно один раз, main
-    var onPCM16Samples: ((Data) -> Void)?             // PCM16 LE mono 24 kHz, sample-очередь
+    var onPCM16Samples: ((Data) -> Void)?             // PCM16 LE mono (16 kHz или 24 kHz по setPCM16SampleRate), sample-очередь
     static let realtimeSampleRate: Int                // 24_000
+    // приватно:
+    // private let pcm16SampleRateLock = OSAllocatedUnfairLock<Int>(initialState: AudioRecorder.realtimeSampleRate)  // [new]
+    // private let pcm16Format16k: AVAudioFormat      // [new] Int16, 16_000 Hz, mono, interleaved
 
     override init()
+    func setPCM16SampleRate(_ sampleRate: Int)        // [new] при sampleRate > 0 обновляет частоту и при изменении сбрасывает pcm16ConverterCache
     func startRecording(deviceUID: String? = nil) throws
     func stopRecording(completion: @escaping (URL?) -> Void)   // URL=nil если нет данных/ошибка
     func cancelRecording()
@@ -615,10 +637,19 @@ enum GeminiTranscription {
 ```swift
 protocol RealtimeTranscriptBackend: AnyObject {
     var onPartialUpdate: ((String) -> Void)? { get set }   // main queue
+    var preferredInputSampleRate: Int { get }              // [new] 24_000 (облако) | 16_000 (GigaAM)
+    var providesFinalTranscript: Bool { get }              // [new] true (облако) | false (GigaAM: финал из WAV)
     func start() throws
-    func appendPCM16(_ data: Data)                          // 16-bit LE mono 24 kHz
+    func appendPCM16(_ data: Data)                         // 16-bit LE mono PCM @ preferredInputSampleRate
     func commitAndAwaitFinal() async throws -> String
     func cancel()
+}
+
+extension RealtimeTranscriptBackend {                      // [new] обратные дефолты для облачных сервисов
+    /// Литерал 24_000 (совпадает с AudioRecorder.realtimeSampleRate): файл входит в
+    /// TEST_PRODUCTION_SOURCES, а AudioRecorder.swift — нет.
+    var preferredInputSampleRate: Int { 24_000 }
+    var providesFinalTranscript: Bool { true }
 }
 ```
 
@@ -686,7 +717,8 @@ final class GeminiLiveTranscriptionService: RealtimeTranscriptBackend {
 
 ### 4.8 Локальная модель GigaAM-v4 (`Sources/GigaAM*.swift`) `[new]`
 
-Все пять файлов `[new]` входят в `TEST_PRODUCTION_SOURCES` (спека 33 §1) и не
+Все шесть файлов `[new]` (включая `Sources/GigaAMLiveTranscriptionService.swift` `[new]`,
+ADR-0013) входят в `TEST_PRODUCTION_SOURCES` (спека 33 §1) и не
 импортируют AppKit/SwiftUI. Поведение — спека 10 §8, хранилище — спека 22 §4a.
 
 ```swift
@@ -823,6 +855,11 @@ actor GigaAMModelRuntime {                   // [new]
                                      // [new] !isRuntimeSupported → localModelInvalid(unsupportedRuntimeMessage)
                                      // до загрузки; таймер простоя отменяется в НАЧАЛЕ вызова
                                      // и перепланируется в defer (спека 10 §8.7)
+    func transcribeSamples(_ samples: [Float], computeMode: GigaAMComputeMode) async throws -> String
+                                     // [new] ADR-0013: инференс по 16 kHz Float32 буферу для live-превью;
+                                     // activeTranscriptions += 1, отмена/перепланировка 300s idle-unload,
+                                     // ensureLoaded(computeMode:) ДО второго try Task.checkCancellation()
+                                     // (прогрев ANE кэшируется даже при ранней отмене превью)
     func unload()
     private var idleTimerGeneration: UInt64  // [new] инкремент на входе в transcribe (прошлый sleep-таймер
                                      // устаревает и отменяется); таймер выгружает только при совпадении
@@ -861,6 +898,42 @@ final class GigaAMModelManager: ObservableObject {   // [new]
                                          artifacts: [GigaAMArtifactFile],
                                          compileModel: (URL) throws -> URL) throws
                                      // verifyArtifact для ВСЕХ artifacts до первого compileModel
+}
+
+// Sources/GigaAMLiveTranscriptionService.swift [new] — import Foundation, Accelerate, os
+final class GigaAMLiveTranscriptionService: RealtimeTranscriptBackend, @unchecked Sendable {   // [new]
+    typealias SampleTranscriber = @Sendable ([Float], GigaAMComputeMode) async throws -> String   // [new]
+
+    struct TimingConfiguration: Equatable, Sendable {        // [new]
+        let pollInterval: TimeInterval                       // 0.08
+        let minInitialSamples: Int                           // 6_400 (0.40 с @ 16 kHz)
+        let minStepSamples: Int                              // 4_800 (0.30 с @ 16 kHz)
+        let minCooldownSeconds: TimeInterval                 // 0.35
+        let maxCooldownSeconds: TimeInterval                 // 1.20
+        let silenceRMSThreshold: Float                       // 0.002
+        static let `default`: TimingConfiguration
+        init(pollInterval: TimeInterval = 0.08,
+             minInitialSamples: Int = 6_400,
+             minStepSamples: Int = 4_800,
+             minCooldownSeconds: TimeInterval = 0.35,
+             maxCooldownSeconds: TimeInterval = 1.20,
+             silenceRMSThreshold: Float = 0.002)
+    }
+
+    var onPartialUpdate: ((String) -> Void)?                 // main queue, непустые уникальные строки
+    var preferredInputSampleRate: Int { GigaAMModelCatalog.sampleRate }   // 16_000
+    var providesFinalTranscript: Bool { false }              // финал всегда из WAV
+
+    init(computeMode: GigaAMComputeMode,
+         timing: TimingConfiguration = .default,
+         sampleTranscriber: @escaping SampleTranscriber = { samples, mode in
+             try await GigaAMModelRuntime.shared.transcribeSamples(samples, computeMode: mode)
+         })
+
+    func start() throws                                      // запускает single-flight runLoop()
+    func appendPCM16(_ data: Data)                           // Int16 LE → Float32 [-1.0, 1.0); <2 B и нечётный хвост отбрасываются
+    func commitAndAwaitFinal() async throws -> String        // cancel() и возврат ""
+    func cancel()                                            // идемпотентно: стоп цикла, очистка буфера, запрет поздних onPartialUpdate
 }
 ```
 
@@ -1632,16 +1705,25 @@ final class RecordingOverlayManager {
 8. `LLMCooldownManager` — actor c `nonisolated static` хелперами (`udKey`,
    `rateLimitCooldown`), формат UserDefaults-ключа `llm_cooldown_expiry_<model>`.
 9. `enum PostProcessingError` содержит все 7 кейсов §5.1 с ассоциированными типами.
-10. Realtime-пара сервисов и протокол `RealtimeTranscriptBackend` собраны по §4.4–4.7;
+10. Realtime-сервисы (облачная пара `RealtimeTranscriptionService` /
+    `GeminiLiveTranscriptionService` + локальный `GigaAMLiveTranscriptionService` `[new]`)
+    и протокол `RealtimeTranscriptBackend` (`preferredInputSampleRate` /
+    `providesFinalTranscript` `[new]`) собраны по §4.4–4.8;
     Configuration-структуры — value types с полями из спеки.
-11. `[new]` Пять файлов `Sources/GigaAM*.swift` и типы §4.8 существуют с точными
+11. `[new]` Шесть файлов `Sources/GigaAM*.swift` (включая `Sources/GigaAMLiveTranscriptionService.swift` `[new]`) и типы §4.8 существуют с точными
     именами; `AIProvider.onDevice`, `OnDeviceLLMBackend`, три локальных кейса
-    `TranscriptionError` и три новых члена `AppState` — по §2.1, §2.2, §4.1.
+    `TranscriptionError` и четыре новых члена `AppState` (`onDeviceLLMBackend`, `gigaAMComputeMode`, `onDeviceLivePreviewEnabled` `[new]`, `gigaAMModelManager`) — по §2.1, §2.2, §4.1.
 12. `[new]` LLM-изоляция: `AIProvider.effectiveLLMProvider(onDeviceLLMBackend:)` и
     чистые `AIProvider.resolveLLMBaseURL` / `resolveLLMAPIKey` возвращают `nil` / `""` /
     `""` при `.onDevice` + `.none`; в `AppState` нет фолбэка `?? .openAICompatible`.
 13. `[new]` `GigaAMModelCatalog.isRuntimeSupported` (macOS 15.0+) проверяется до
     скачивания, компиляции и загрузки моделей; target сборки остаётся macOS 13.0.
+14. `[new]` Локальное live-превью (ADR-0013): `RealtimeTranscriptBackend` имеет
+    `preferredInputSampleRate` / `providesFinalTranscript` с дефолтами `24_000` / `true`,
+    `GigaAMLiveTranscriptionService` возвращает `16_000` / `false`,
+    `AudioRecorder.setPCM16SampleRate(_:)` и проверка `converter.outputFormat == target`
+    в `LockedConverterCache.get(matching:target:)` реализованы по §3.1, а
+    `AppSettingsDefaults.onDeviceLivePreviewEnabled == true` закреплён тестами.
 
 ---
 
@@ -1649,6 +1731,13 @@ final class RecordingOverlayManager {
 
 | Сущность | Файл | Раздел |
 |---|---|---|
+| `RealtimeTranscriptBackend.preferredInputSampleRate`, `RealtimeTranscriptBackend.providesFinalTranscript` (default extension `24_000` / `true`) `[new]` | `Sources/RealtimeTranscriptBackend.swift` | §4.4 |
+| `Sources/GigaAMLiveTranscriptionService.swift`: `final class GigaAMLiveTranscriptionService`, `SampleTranscriber`, `TimingConfiguration` `[new]` | `[new]` | §1.2, §4.8 |
+| `GigaAMModelRuntime.transcribeSamples(_:computeMode:)` `[new]` | `Sources/GigaAMTranscriber.swift` | §4.8 |
+| `AudioRecorder.setPCM16SampleRate(_:)`, `pcm16SampleRateLock`, `pcm16Format16k`; проверка `converter.outputFormat == target` в `LockedConverterCache.get(matching:target:)` `[new]` | `Sources/AudioRecorder.swift` | §3.1 |
+| `AppSettingsDefaults.onDeviceLivePreviewEnabled = true` `[new]` | `Sources/AppSettingsDefaults.swift` | §2.1 |
+| `AppState.onDeviceLivePreviewEnabled: Bool` (`"on_device_live_preview_enabled"`) `[new]` | `Sources/AppState.swift` | §2.2 |
+| `Tests/GigaAMLiveTranscriptionTests.swift`: `enum GigaAMLiveTranscriptionTests` `[new]` | `[new]` | §1.2 |
 | `Sources/GigaAMModelCatalog.swift`: `enum GigaAMModelCatalog`, `struct GigaAMArtifactFile`, `enum GigaAMComputeMode` `[new]` | `[new]` | §1.2, §4.8 |
 | `Sources/GigaAMMelExtractor.swift`: `enum GigaAMMelExtractor`, `struct GigaAMMelFeatures` `[new]` | `[new]` | §1.2, §4.8 |
 | `static func GigaAMMelExtractor.hzToMelHTK(_ hz: Double) -> Double`, `static func GigaAMMelExtractor.melToHzHTK(_ mel: Double) -> Double` `[new]` | `Sources/GigaAMMelExtractor.swift` | §4.8 |

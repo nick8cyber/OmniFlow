@@ -53,7 +53,7 @@ Dev-иконка — «hammer-on-waveform», чтобы в доке отлича
 `AppIcon-Source.png`, `AppIcon.icns`, `dmg-background.tiff` (+ png/@2x
 исходники), `demo.gif`.
 
-### TEST_PRODUCTION_SOURCES — точный список (32 файла)
+### TEST_PRODUCTION_SOURCES — точный список (33 файла)
 
 Компиляция тестов тянет **только** эти продакшн-файлы (UI/AppKit-слой в тесты
 не входит):
@@ -66,11 +66,12 @@ Sources/AppSettingsDefaults.swift
 Sources/GeminiLiveTranscription.swift
 Sources/GeminiLiveTranscriptionService.swift
 Sources/GeminiTranscription.swift
-Sources/GigaAMMelExtractor.swift        [new]
-Sources/GigaAMModelCatalog.swift        [new]
-Sources/GigaAMModelManager.swift        [new]
-Sources/GigaAMTokenizer.swift           [new]
-Sources/GigaAMTranscriber.swift         [new]
+Sources/GigaAMLiveTranscriptionService.swift   [new]
+Sources/GigaAMMelExtractor.swift               [new]
+Sources/GigaAMModelCatalog.swift               [new]
+Sources/GigaAMModelManager.swift               [new]
+Sources/GigaAMTokenizer.swift                  [new]
+Sources/GigaAMTranscriber.swift                [new]
 Sources/LLMAPITransport.swift
 Sources/LLMCooldownManager.swift
 Sources/LiveAudioLevelNormalizer.swift
@@ -96,15 +97,17 @@ Sources/ShortcutCore/ShortcutValidation.swift
 (`UpdateManager.swift` исключён из тестовой компоновки — он тянет AppKit ради
 одного `SemanticVersion`, а `SemanticVersion` давно живёт в отдельном файле;
 `PostProcessingService`/`LiveAudioLevelNormalizer`/`AppSettingsDefaults`
-добавлены сюитами аудита A; пять файлов `GigaAM*.swift` `[new]` добавлены
-сюитом `GigaAMTests` (ADR-0012): они импортируют только `Foundation`, `CoreML`,
-`Accelerate`, `AVFoundation`, `CryptoKit`, `Combine` — без AppKit/SwiftUI. `AIProvider.swift`
+добавлены сюитами аудита A; шесть файлов `GigaAM*.swift` `[new]` добавлены
+сюитами `GigaAMTests` (ADR-0012) и `GigaAMLiveTranscriptionTests` (ADR-0013):
+они импортируют только `Foundation`, `CoreML`, `Accelerate`, `AVFoundation`,
+`CryptoKit`, `Combine`, `os` — без AppKit/SwiftUI. `AIProvider.swift`
 и `TranscriptionService.swift` ссылаются на `GigaAMModelCatalog` / `GigaAMModelRuntime`, поэтому
 без этих файлов тестовая сборка не линкуется. Порядок списка — как в
-`Makefile` (алфавитно, `ShortcutCore/` в конце); маркер `[new]` — только в спеке.)
+`Makefile` (алфавитно `LC_ALL=C`, `Sources/GigaAMLiveTranscriptionService.swift` перед
+`Sources/GigaAMMelExtractor.swift`, `ShortcutCore/` в конце); маркер `[new]` — только в спеке.)
 
-`TEST_SOURCES = $(shell find Tests -name '*.swift' | LC_ALL=C sort)` (23 файла,
-включая `Tests/GigaAMTests.swift` `[new]`; спека 32).
+`TEST_SOURCES = $(shell find Tests -name '*.swift' | LC_ALL=C sort)` (24 файла,
+включая `Tests/GigaAMLiveTranscriptionTests.swift` `[new]` и `Tests/GigaAMTests.swift` `[new]`; спека 32).
 
 ---
 
@@ -248,9 +251,9 @@ codesign --force --options runtime --sign "$(CODESIGN_IDENTITY)" \
 никаких entitlements на accessibility/screen-recording (это TCC-разрешения,
 не entitlements — фиксировать, чтобы не «чинили» не туда).
 
-`[new]` Локальная модель GigaAM-v4 (ADR-0012) entitlements **не добавляет**:
-CoreML-инференс и `MLModel.compileModel(at:)` работают под Hardened Runtime без ключей,
-скачивание весов в не-sandboxed приложении не требует
+`[new]` Локальная модель GigaAM-v4 (ADR-0012) и её локальное live-превью (ADR-0013)
+entitlements **не добавляют**: CoreML-инференс, Accelerate и `MLModel.compileModel(at:)`
+работают под Hardened Runtime без ключей, скачивание весов в не-sandboxed приложении не требует
 `com.apple.security.network.client`. После сборки `OmniFlow.entitlements` по-прежнему
 содержит только `com.apple.security.device.audio-input`. Universal-сборка
 (`make ARCH=universal CODESIGN_IDENTITY=-`) обязана компилировать `GigaAM*.swift` для
@@ -307,7 +310,7 @@ CoreML-инференс и `MLModel.compileModel(at:)` работают под H
 
 - [ ] Переменные: APP_NAME ?= OmniFlow Dev, BUNDLE_ID ?= com.nick8cyber.omniflow.dev, CODESIGN_IDENTITY ?= OmniFlow Dev, ARCH ?= uname -m; экранирование пробела в пути цели
 - [ ] SOURCES = find Sources -name '*.swift' | LC_ALL=C sort
-- [ ] TEST_PRODUCTION_SOURCES — ровно 32 файла из §1 (без UI-слоя; включая 5 файлов `GigaAM*.swift` `[new]`); TEST_SOURCES — 23 файла (`Tests/GigaAMTests.swift` `[new]`)
+- [ ] TEST_PRODUCTION_SOURCES — ровно 33 файла из §1 (без UI-слоя; включая 6 файлов `GigaAM*.swift` `[new]`, из них `Sources/GigaAMLiveTranscriptionService.swift` `[new]` в порядке `LC_ALL=C` перед `Sources/GigaAMMelExtractor.swift`); TEST_SOURCES — 24 файла (`Tests/GigaAMLiveTranscriptionTests.swift` `[new]` и `Tests/GigaAMTests.swift` `[new]`)
 - [ ] all: swiftc -parse-as-library -target <arch>-apple-macosx13.0; universal = arm64 + x86_64 + lipo
 - [ ] Бандл: Contents/MacOS + Contents/Resources/AppIcon.icns; plutil -replace: CFBundleName/DisplayName/Executable/Identifier + 3 usage-описания с $(APP_NAME)
 - [ ] codesign --force --options runtime --sign identity --entitlements OmniFlow.entitlements
@@ -325,6 +328,8 @@ CoreML-инференс и `MLModel.compileModel(at:)` работают под H
 
 | Сущность | Раздел |
 |---|---|
+| `Sources/GigaAMLiveTranscriptionService.swift` в `TEST_PRODUCTION_SOURCES` (33 файла, `LC_ALL=C` перед `Sources/GigaAMMelExtractor.swift`) `[new]` | §1 |
+| `Tests/GigaAMLiveTranscriptionTests.swift` в `TEST_SOURCES` (24 файла) `[new]` | §1 |
 | `Sources/GigaAMMelExtractor.swift`, `Sources/GigaAMModelCatalog.swift`, `Sources/GigaAMModelManager.swift`, `Sources/GigaAMTokenizer.swift`, `Sources/GigaAMTranscriber.swift` в `TEST_PRODUCTION_SOURCES` `[new]` | §1 |
 | `Tests/GigaAMTests.swift` в `TEST_SOURCES` `[new]` | §1 |
 | Runtime-требование macOS 15.0+ для `AIProvider.onDevice` (`GigaAMModelCatalog.minimumMacOSMajorVersion`, `isRuntimeSupported`) при target сборки macOS 13.0 `[new]` | §2.1 |

@@ -37,7 +37,7 @@
 
 | Файл | Ответственность | Зависимости |
 |---|---|---|
-| `Sources/AudioRecorder.swift` | `final class AudioRecorder: NSObject, ObservableObject, AVCaptureAudioDataOutputSampleBufferDelegate`. Захват микрофона через `AVCaptureSession` + `AVCaptureAudioDataOutput`; параллельно пишет нормализованный WAV 16 кГц mono Int16 в temp-файл и стримит PCM16 24 кГц колбэком `onPCM16Samples`; RMS-уровень → `@Published audioLevel`; watchdog на «тишину буферов»; обработка interruption. | AVFoundation, CoreMedia, `LiveAudioLevelNormalizer` |
+| `Sources/AudioRecorder.swift` | `final class AudioRecorder: NSObject, ObservableObject, AVCaptureAudioDataOutputSampleBufferDelegate`. Захват микрофона через `AVCaptureSession` + `AVCaptureAudioDataOutput`; параллельно пишет нормализованный WAV 16 кГц mono Int16 в temp-файл и стримит PCM16 (24 кГц для облачных сокетов или напрямую 16 кГц без повторного ресемплинга через `setPCM16SampleRate(_:)` `[new]`) колбэком `onPCM16Samples`; RMS-уровень → `@Published audioLevel`; watchdog на «тишину буферов»; обработка interruption. | AVFoundation, CoreMedia, `LiveAudioLevelNormalizer` |
 | `Sources/LiveAudioLevelNormalizer.swift` | `struct LiveAudioLevelNormalizer` — адаптивный нормализатор RMS → 0…1 для визуализации (шумовой пол, пик-потолок, гейт, сглаживание attack/release). Чистая логика, покрыта тестами. | Foundation |
 | `Sources/SystemAudioStatus.swift` | `enum SystemAudioStatus` — чтение/установка мьюта и громкости устройства вывода по умолчанию через CoreAudio (`kAudioDevicePropertyMute`, `kAudioDevicePropertyVolumeScalar`). Нужен для «приглушить системный звук на время диктовки». | CoreAudio |
 
@@ -47,16 +47,17 @@
 |---|---|---|
 | `Sources/TranscriptionService.swift` | `class TranscriptionService` — батчевая (файловая) транскрипция: multipart POST на `<base>/audio/transcriptions` (OpenAI-совместимый, напр. Groq) либо, для Gemini-моделей, JSON POST на Interactions API. Таймаут-гонка через `TranscriptionTimeoutRaceState`. `static friendlyHTTPMessage(status:host:)` — человекочитаемые ошибки по HTTP-статусу. `static validateAPIKey(_:baseURL:)` — GET `/models` c таймаутом 10 c. | `LLMAPITransport`, `GeminiTranscription`, `TranscriptionResponseParser` |
 | `Sources/TranscriptTextCore.swift` | Чистые функции: `enum TranscriptionResponseParser` (парсинг ответа транскрипции + фильтр галлюцинаций Whisper), `enum TranscriptOutputSanitizer` (`postProcessedTranscript`, `commandModeTranscript`, `verbatimTranslation`, `appearsToHaveExecutedInstruction`) и `enum TranscriptCommandParser` (press-enter команда §4.7). Покрыто тестами. | Foundation, os.log |
-| `Sources/AppSettingsDefaults.swift` | `enum AppSettingsDefaults` — дефолты свежей установки (§2.2: `commandModeEnabled = false`, `commandModeManualModifierRawValue = "option"`), вынесены из AppState, чтобы тестовый слой мог пиннить их без AppKit. | Foundation |
+| `Sources/AppSettingsDefaults.swift` | `enum AppSettingsDefaults` — дефолты свежей установки (§2.2: `commandModeEnabled = false`, `commandModeManualModifierRawValue = "option"`, `onDeviceLivePreviewEnabled = true` `[new]`), вынесены из AppState, чтобы тестовый слой мог пиннить их без AppKit. | Foundation |
 | `Sources/GeminiTranscription.swift` | `enum GeminiTranscription` — проводной формат Google Interactions API для батчевых `gemini-*-transcribe` (не `-live`): `handlesModel`, `resolvedBaseURL`, `endpoint`, `requestBody`, `vocabularyTerms`, `failureMessage`, `transcript(fromResponse:)`. | Foundation |
-| `Sources/RealtimeTranscriptBackend.swift` | `protocol RealtimeTranscriptBackend: AnyObject` — контракт стримингового бэкенда (см. 01-contracts §3.2). | Foundation |
+| `Sources/RealtimeTranscriptBackend.swift` | `protocol RealtimeTranscriptBackend: AnyObject` — контракт стримингового бэкенда (`preferredInputSampleRate` `[new]`, `providesFinalTranscript` `[new]`, дефолты `24_000` / `true`, см. 01-contracts §4.4). | Foundation |
 | `Sources/RealtimeTranscriptionService.swift` | `final class RealtimeTranscriptionService: RealtimeTranscriptBackend` — OpenAI-совместимый realtime WebSocket (`session.update` → `input_audio_buffer.append` → `input_audio_buffer.commit` → события `conversation.item.input_audio_transcription.*`). `static deriveWebSocketURL(baseURL:model:language:)`. | Foundation, os.log |
 | `Sources/GeminiLiveTranscription.swift` | `enum GeminiLiveTranscription` — проводной формат Gemini Live API (`setup` / `realtimeInput` / `serverContent`): `handlesModel`, `socketURL`, `setupMessage`, `audioMessage`, `audioStreamEndMessage`, `normalizedModelPath`, `parseServerFrame`. | Foundation |
 | `Sources/GeminiLiveTranscriptionService.swift` | `final class GeminiLiveTranscriptionService: RealtimeTranscriptBackend` — Gemini Live WebSocket, sibling `RealtimeTranscriptionService` с идентичной поверхностью. | Foundation, os.log |
+| `Sources/GigaAMLiveTranscriptionService.swift` `[new]` | `final class GigaAMLiveTranscriptionService: RealtimeTranscriptBackend` `[new]` — локальное single-flight live-превью 16 кГц PCM16 во время записи (`preferredInputSampleRate = 16_000`, `providesFinalTranscript = false`, coalescing/drop-while-busy, фильтр тишины, rollover `> 480_000` сэмплов через `LiveTranscriptAccumulator`, спека 10 §8.8, ADR-0013). Чистый модуль без AppKit/SwiftUI. | Foundation, Accelerate, os, `GigaAMModelCatalog`, `GigaAMMelExtractor`, `GigaAMTranscriber`, `LiveTranscriptAccumulator` |
 | `Sources/GigaAMModelCatalog.swift` `[new]` | `enum GigaAMModelCatalog` `[new]` (id `"gigaam-v4-e2e-rnnt"`, ревизия HF, манифест 11 файлов, константы mel/RNN-T, `handlesModel(_:)`), `struct GigaAMArtifactFile` `[new]`, `enum GigaAMComputeMode` `[new]` (`cpuExact` / `neuralEngine`). Чистая логика без AppKit/SwiftUI. | Foundation, CoreML |
 | `Sources/GigaAMMelExtractor.swift` `[new]` | `enum GigaAMMelExtractor` `[new]` — чтение WAV → 16 кГц mono `Float32`, нарезка `> 480_000` отсчётов по silence valley, log-mel 64×≤2999 (спека 10 §8.3); `struct GigaAMMelFeatures` `[new]`. | AVFoundation, Accelerate, CoreML |
 | `Sources/GigaAMTokenizer.swift` `[new]` | `struct GigaAMTokenizer` `[new]` — `tokens.json` (1024 SentencePiece-куска) → текст. | Foundation |
-| `Sources/GigaAMTranscriber.swift` `[new]` | `protocol GigaAMCoreMLBackend` `[new]`, `final class LiveGigaAMCoreMLBackend` `[new]` (3 `MLModel`), `enum GigaAMTranscriber` `[new]` (жадный RNN-T, stride-safe `MLMultiArray`), `actor GigaAMModelRuntime` `[new]` (загрузка/прогрев/выгрузка). | CoreML, Foundation |
+| `Sources/GigaAMTranscriber.swift` `[new]` | `protocol GigaAMCoreMLBackend` `[new]`, `final class LiveGigaAMCoreMLBackend` `[new]` (3 `MLModel`), `enum GigaAMTranscriber` `[new]` (жадный RNN-T, stride-safe `MLMultiArray`), `actor GigaAMModelRuntime` `[new]` (загрузка/прогрев/выгрузка, `transcribe(fileURL:computeMode:)`, `transcribeSamples(_:computeMode:)` `[new]`). | CoreML, Foundation |
 | `Sources/GigaAMModelManager.swift` `[new]` | `final class GigaAMModelManager: ObservableObject` `[new]` — скачивание 11 артефактов, SHA-256 до `MLModel.compileModel(at:)`, компиляция, `install_receipt.json`, удаление; `enum GigaAMModelState: Equatable` `[new]` (спека 22 §4a). | Foundation, CoreML, CryptoKit, Combine |
 
 ### 1.5 Пост-обработка и контекст
@@ -187,6 +188,7 @@ extension Notification.Name {
 | `GigaAMModelCatalog.minimumTimeoutSeconds` `[new]` | `60` c | Эффективный таймаут локальной модели = `max(transcriptionTimeoutSeconds, 60)` |
 | `GigaAMModelCatalog.totalByteCount` `[new]` | `483_142_745` B (11 файлов) | Суммарный размер артефактов (спека 22 §4a) |
 | `GigaAMModelCatalog.maxWindowSamples` `[new]` | `480_000` (30 c при 16 кГц) | Окно энкодера; длиннее — нарезка по silence valley (спека 10 §8.2) |
+| `GigaAMLiveTranscriptionService.TimingConfiguration` `[new]` | `pollInterval = 0.08` c, `minInitialSamples = 6_400` (0.40 c), `minStepSamples = 4_800` (0.30 c), `minCooldownSeconds = 0.35` c, `maxCooldownSeconds = 1.20` c, `silenceRMSThreshold = 0.002` | Тайминги single-flight цикла локального live-превью (спека 10 §8.8, ADR-0013) |
 
 ### 2.2 UserDefaults-ключи (все, с дефолтами при отсутствии ключа)
 
@@ -227,6 +229,7 @@ extension Notification.Name {
 | `ai_provider` | String rawValue `gemini` / `openAICompatible` / `onDevice` `[new]` | миграция из `transcription_model` (содержит `gemini` → `gemini`; `GigaAMModelCatalog.handlesModel` `[new]` → `onDevice`) |
 | `on_device_llm_backend` `[new]` | String rawValue `none` / `gemini` / `openAICompatible` (`OnDeviceLLMBackend` `[new]`) | `none`; неизвестное значение → `none` |
 | `gigaam_compute_mode` `[new]` | String rawValue `cpuExact` / `neuralEngine` (`GigaAMComputeMode` `[new]`) | `cpuExact`; неизвестное значение → `cpuExact` |
+| `on_device_live_preview_enabled` `[new]` | Bool | `true` (`AppSettingsDefaults.onDeviceLivePreviewEnabled` `[new]`; nil → `true`) |
 | `gemini_transcription_mode` | String rawValue `smart` / `verbatim` | `smart` |
 | `transcription_timeout_seconds`, `post_processing_timeout_seconds`, `context_request_timeout_seconds` | Double | `0` → используется 20 |
 | `keychain_migration_done` | String в `.settings` | маркер миграции Keychain→файл |
@@ -282,6 +285,7 @@ extension Notification.Name {
 | `geminiTranscriptionMode` | `GeminiTranscriptionMode` | UserDefaults `gemini_transcription_mode` |
 | `onDeviceLLMBackend` `[new]` | `OnDeviceLLMBackend` `[new]` | UserDefaults `on_device_llm_backend`; при `aiProvider == .onDevice` — согласование LLM-моделей через `AIProvider.adjustedLLMModel(current:provider:fallback:)` с `provider = onDeviceLLMBackend.llmProvider` `[new]` (при `none` модели не трогаются), `rebuildContextService()`, `refreshAvailableModels()` |
 | `gigaAMComputeMode` `[new]` | `GigaAMComputeMode` `[new]` | UserDefaults `gigaam_compute_mode`; `GigaAMModelRuntime.shared.unload()` `[new]` (следующий прогрев загрузит модели с новыми `MLComputeUnits`) |
+| `onDeviceLivePreviewEnabled` `[new]` | Bool | UserDefaults `on_device_live_preview_enabled` (дефолт `AppSettingsDefaults.onDeviceLivePreviewEnabled` = `true` `[new]`); при выключении (`false`) во время записи, если активен сервис с `!providesFinalTranscript`, останавливает превью: `onPCM16Samples = nil`, `audioRecorder.setPCM16SampleRate(AudioRecorder.realtimeSampleRate)`, `service.cancel()`, `realtimeService = nil`, `overlayManager.updateInterimTranscript("")` |
 
 **Runtime-состояние (без persist):**
 
@@ -553,7 +557,15 @@ private enum SessionIntent {
    `lastPostProcessingStatus`, `lastPostProcessingPrompt`, `lastContextScreenshotDataURL = nil`,
    `lastContextScreenshotStatus = "No screenshot"`);
 5. `isRecording = false` (flag-файл снимается), `restoreAudioInterruptionIfNeeded()`
-   ( unmute, если мы мьютили), `isTranscribing = true`,
+   (unmute, если мы мьютили), **ранняя отмена превью-бэкенда** `[new]` (до
+   `audioRecorder.stopRecording`): если `let service = realtimeService,
+   !service.providesFinalTranscript` (локальное превью GigaAM-v4, ADR-0013) —
+   сразу отцепляет `audioRecorder.onPCM16Samples = nil`, сбрасывает частоту
+   `audioRecorder.setPCM16SampleRate(AudioRecorder.realtimeSampleRate)`,
+   вызывает `service.cancel()` и обнуляет `realtimeService = nil`, **не вызывая**
+   `overlayManager.updateInterimTranscript("")` (оверлей плавно удерживает
+   последний распознанный текст на время короткой `.transcribing`, пока считается
+   авторитетный финал по WAV); `isTranscribing = true`,
    `statusText = "Preparing audio..."`, `errorMessage = nil`,
    `playAlertSound(named: "Pop")`, `overlayManager.showTranscribing()`;
 6. `audioRecorder.stopRecording { fileURL in ... }` (completion на main):
@@ -584,12 +596,16 @@ private enum SessionIntent {
    resolvedTranscriptionLanguage, customVocabulary:, geminiTranscriptionMode:,
    gigaAMComputeMode:)` (параметр `gigaAMComputeMode` `[new]`; при локальной
    модели пустые `apiKey`/`baseURL` допустимы, спека 10 §8);
-8. **realtime → batch fallback**: `rawTranscript = try await Self.resolveRawTranscript(realtimeService: fileService: fileURL:)`:
-   - если realtime-сервис был: `try Task.checkCancellation()`; через
-     `withTaskCancellationHandler` вызвать `realtimeService.commitAndAwaitFinal()`;
-     `CancellationError` — пробросить; **любая другая ошибка realtime → fallback на
-     `fileService.transcribe(fileURL:)`** (строгий порядок: сначала commit realtime,
-     файловый POST не платится, если realtime удался);
+8. **realtime → batch fallback**: `rawTranscript = try await Self.resolveRawTranscript(realtimeService: fileService: fileURL: peakAudioLevel:)`:
+   - если realtime-сервис был:
+     - `[new]` `guard realtimeService.providesFinalTranscript` — если `false`,
+       вызывает `realtimeService.cancel()` и переходит напрямую к
+       `fileService.transcribe(fileURL:)` без 6-секундного `LiveFinishDecision`;
+     - иначе `try Task.checkCancellation()`; через
+       `withTaskCancellationHandler` вызвать `realtimeService.commitAndAwaitFinal()`;
+       `CancellationError` — пробросить; **любая другая ошибка realtime → fallback на
+       `fileService.transcribe(fileURL:)`** (строгий порядок: сначала commit realtime,
+       файловый POST не платится, если realtime удался);
    - без realtime — сразу файловый `transcribe(fileURL:)`;
 9. `parsedTranscript = Self.parseTranscriptCommands(from: rawTranscript,
    pressEnterCommandEnabled: isPressEnterVoiceCommandEnabled)` (§4.7);
@@ -827,20 +843,21 @@ startRecording(triggerMode:)
         isRecording = true → AppState.writeRecordingStateFlag(true)  [файл is-recording]
         [0.2 c таймер] → RecordingOverlayManager.showInitializing
         AudioRecorder.startRecording(deviceUID:)            [фон. очередь]
-            captureOutput → appendSampleBufferToFile (WAV 16k Int16)
-                          → emitPCM16IfNeeded → onPCM16Samples → RealtimeTranscriptBackend.appendPCM16
+            captureOutput → appendSampleBufferToFile (WAV 16k Int16) → буфер 16k
+                          → emitPCM16IfNeeded (16k напрямую без конвертера | 24k через pcm16ConverterCache) → onPCM16Samples → RealtimeTranscriptBackend.appendPCM16
                           → updateAudioLevel → LiveAudioLevelNormalizer → @Published audioLevel → overlayManager.updateAudioLevel
                           → первый rms > 0 → onRecordingReady → statusText "Recording...", overlay showRecording/transitionToRecording, Tink
-        startRealtimeStreamingIfEnabled → RealtimeTranscriptionService.start / GeminiLiveTranscriptionService.start
+        startRealtimeStreamingIfEnabled → GigaAMLiveTranscriptionService.start [new] (onDevice + preview on) | GeminiLiveTranscriptionService.start | RealtimeTranscriptionService.start
         startContextCapture → AppContextService.collectContext (AX + скриншот + LLM)
 
 stopAndTranscribe()
+    → [!providesFinalTranscript: отцепить onPCM16Samples, reset 24k, service.cancel(), realtimeService = nil — без сброса interimTranscript] [new]
     → AudioRecorder.stopRecording { fileURL }                        [sessionQueue → main]
         → AppState.saveAudioFile(from:) → <AppSupport>/<AppName>/audio/<UUID>.wav
         → statusText "Transcribing...", overlayManager.showTranscribing
         → transcriptionTask:
-            resolveRawTranscript (realtime commitAndAwaitFinal → fallback fileService.transcribe)
-            → TranscriptionService.transcribe(fileURL:) [multipart /audio/transcriptions | GeminiInteractions]
+            resolveRawTranscript ([!providesFinalTranscript → cancel + WAV] | realtime commitAndAwaitFinal → fallback fileService.transcribe)
+            → TranscriptionService.transcribe(fileURL:) [GigaAM CoreML | multipart /audio/transcriptions | GeminiInteractions]
             → TranscriptionResponseParser.parse (verbose_json + hallucination-фильтр)
             → AppState.parseTranscriptCommands (press enter regex)
             → processTranscript:
@@ -898,7 +915,10 @@ stopAndTranscribe()
   (16 кГц Int16 mono), `session.startRunning()`; temp-файл
   `<tmp>/<UUID>.wav`; ошибка → `AudioRecorderError.*`.
 - `captureOutput` (sampleBufferQueue): пишет в WAV (конвертация через `AVAudioConverter`
-  при несовпадении формата), стримит PCM16 24 кГц (`onPCM16Samples`), считает RMS →
+  при несовпадении формата) и возвращает записанный 16 кГц буфер, стримит PCM16
+  (`onPCM16Samples`: при `pcm16SampleRate == 16_000` `[new]` берёт байты напрямую
+  из этого буфера без второго ресемплинга; иначе 24 кГц через `pcm16ConverterCache`),
+  считает RMS →
   `LiveAudioLevelNormalizer.normalizedLevel(forRMS:)` → `audioLevel` (main), инкремент
   буфер-счётчика; первый `rms > 0` → `onRecordingReady` (ровно один раз);
   ошибка записи файла → `reportRecordingFailure` (один раз).
@@ -1023,25 +1043,41 @@ async -> (finalTranscript: String, outcome: TranscriptProcessingOutcome, prompt:
    `"Could not reliably infer a two-sentence summary for <app> from the screenshot and metadata."`
    (или `"... from the visible metadata."`).
 
-### 4.6 Realtime-стриминг (выбор сервиса)
+### 4.6 Realtime-стриминг и локальное live-превью (выбор сервиса)
 
 `startRealtimeStreamingIfEnabled()` (вызывается в `beginRecording` до старта рекордера):
-guard `realtimeStreamingEnabled`; **guard `aiProvider != .onDevice &&
-!GigaAMModelCatalog.handlesModel(transcriptionModel)`** `[new]` — при локальной
-модели WebSocket не открывается вовсе (ни Gemini Live, ни OpenAI Realtime),
-аудио не покидает Mac; model = trimmed `realtimeStreamingModel`;
+1. **Локальная ветка (проверяется первой, ДО `guard realtimeStreamingEnabled`)** `[new]` (ADR-0013):
+   если `aiProvider == .onDevice || GigaAMModelCatalog.handlesModel(transcriptionModel)`:
+   - облачный WebSocket (ни Gemini Live, ни OpenAI Realtime) не открывается никогда —
+     аудио не покидает Mac;
+   - если выполнены все четыре условия: `onDeviceLivePreviewEnabled`,
+     `GigaAMModelCatalog.isRuntimeSupported`, `gigaAMModelManager.state == .ready`,
+     `!gigaAMModelManager.isDeleting` — запускается
+     `start(realtimeService: GigaAMLiveTranscriptionService(computeMode: gigaAMComputeMode))` `[new]`;
+   - иначе метод возвращает управление без старта сервиса (только батч по WAV).
+2. **Облачная ветка:** `guard realtimeStreamingEnabled else { return }`;
+   `model = trimmed realtimeStreamingModel`:
 - `GeminiLiveTranscription.handlesModel(model)` (префикс `gemini-` + суффикс `-transcribe-live`)
   → `GeminiLiveTranscriptionService.Configuration(baseURL: resolvedTranscriptionBaseURL,
   apiKey: resolvedTranscriptionAPIKey, model:, customVocabulary:, sampleRate:
-  AudioRecorder.realtimeSampleRate)` → `start(service:)`;
+  AudioRecorder.realtimeSampleRate, transcriptionMode: geminiTranscriptionMode,
+  language: resolvedTranscriptionLanguage)` → `start(realtimeService:)`;
 - иначе если `GeminiTranscription.handlesModel(transcriptionModel)` (батчевая Gemini-модель)
   → **стриминг пропускается** (OpenAI-сокет не аутентифицируется Gemini-ключом);
 - иначе `RealtimeTranscriptionService.Configuration(baseURL:trimmedBase, apiKey:,
   model:, language: resolvedTranscriptionLanguage)`; пустой baseURL → пропуск.
 
-`start(service:)`: `try service.start()` (ошибка → только лог, стриминга нет);
-`realtimeService = service`; `audioRecorder.onPCM16Samples = { service?.appendPCM16($0) }`.
-`tearDownRealtimeService()`: `onPCM16Samples = nil`, `realtimeService?.cancel()`, nil.
+`start(realtimeService:)`: `try service.start()` (ошибка → только лог, стриминга нет);
+`realtimeService = service`; `service.onPartialUpdate = { [weak self] text in self?.overlayManager.updateInterimTranscript(text) }`;
+**перед подпиской `onPCM16Samples` выставляет**
+`audioRecorder.setPCM16SampleRate(service.preferredInputSampleRate)` `[new]`
+(`16_000` для GigaAM, `24_000` для облачных сокетов);
+`audioRecorder.onPCM16Samples = { [weak service] data in service?.appendPCM16(data) }`.
+`tearDownRealtimeService()` (используется при отмене по `Esc`, отказе записи и
+аварийном стопе): `audioRecorder.onPCM16Samples = nil`,
+`audioRecorder.setPCM16SampleRate(AudioRecorder.realtimeSampleRate)` `[new]`,
+`realtimeService?.cancel()`, `realtimeService = nil`,
+`overlayManager.updateInterimTranscript("")`.
 
 OpenAI-сервис: `deriveWebSocketURL` — `https→wss`, `http→ws`; хвост `/v1` → `/realtime`,
 иначе `/v1/realtime`; query `intent=transcription` добавляется если отсутствует;
@@ -1229,12 +1265,15 @@ Paste Again внутри окна восстановления совпадал�
   `AppState.handleUpdateOverlayPressed()` → dismiss, `selectedSettingsTab = .general`,
   post `.showSettings`, затем `UpdateManager.showUpdateAlert()`.
 
-### 4.14 Локальный провайдер `onDevice` (GigaAM-v4, ADR-0012) `[new]`
+### 4.14 Локальный провайдер `onDevice` (GigaAM-v4, ADR-0012 / ADR-0013) `[new]`
 
 Режим `aiProvider == .onDevice` `[new]` распознаёт речь на Mac через CoreML
-(транспорт — спека 10 §8, хранилище весов — спека 22 §4a). Ключи UserDefaults:
-`on_device_llm_backend` `[new]` (`OnDeviceLLMBackend` `[new]`, дефолт `none`) и
-`gigaam_compute_mode` `[new]` (`GigaAMComputeMode` `[new]`, дефолт `cpuExact`).
+(транспорт и локальное live-превью — спека 10 §8, хранилище весов — спека 22 §4a).
+Ключи UserDefaults:
+`on_device_llm_backend` `[new]` (`OnDeviceLLMBackend` `[new]`, дефолт `none`),
+`gigaam_compute_mode` `[new]` (`GigaAMComputeMode` `[new]`, дефолт `cpuExact`) и
+`on_device_live_preview_enabled` `[new]` (`Bool`, дефолт `true` через
+`AppSettingsDefaults.onDeviceLivePreviewEnabled` `[new]`, ADR-0013).
 
 **Маршрутизация.** `setAIProvider(.onDevice)` ставит
 `transcriptionModel = AIProvider.onDeviceBatchModel` (`"gigaam-v4-e2e-rnnt"`) `[new]`
@@ -1271,6 +1310,7 @@ Paste Again внутри окна восстановления совпадал�
 | Edit Mode (`SessionIntent.command`) | **старт:** `resolveSessionIntent` → `rejectCommandModeLLMBackendRequirement(triggerMode:)` `[new]` (§2.6) — мгновенный отказ ДО начала записи: запись не запускается, `errorMessage`/`statusText`/тост = `"Edit Mode needs an LLM backend — select one in Settings → AI Provider."`, без сети и без вставки. **Страховка** (бэкенд снят во время записи, повтор из истории): `processTranscript` сразу возвращает `("", .commandModeFailedFallback(invocation:), "")` без `commandTransform` и сети; вставка отменяется (ADR-0009); в ветке `.commandModeFailedFallback` (`Sources/AppState.swift:1719-1726`) при `!aiProvider.hasLLMBackend(onDeviceLLMBackend:)` `errorMessage` и тост = `"Edit Mode needs an LLM backend — select one in Settings → AI Provider."` вместо общего `"Edit mode failed — paste cancelled. The dictated text is kept in History."` (спека 11 §11). При повторе из истории (`finishRetry`) ветка вставки не выполняется: в записи истории фиксируется `postProcessingStatus = "Edit mode failed — paste cancelled (<automatic\|manual>)"` (`debugStatus = "Retried"`), `errorMessage` не перезаписывается, буфер обмена и `lastTranscript` не трогаются (пустой результат) | `commandTransform` через бэкенд |
 | Output Language | перевод не запрашивается: `(trimmedRaw, .preservedExactWordingTranslationFailedFallback, "")` | `translateVerbatim` / cleanup с `applyOutputLanguage` |
 | Realtime WebSocket | не открывается (§4.6) | не открывается (§4.6) |
+| Локальное live-превью `[new]` (ADR-0013) | при `on_device_live_preview_enabled == true` + `isRuntimeSupported` + `.ready` + `!isDeleting` — `GigaAMLiveTranscriptionService` (16 кГц PCM16, 0 байт по сети); финал всегда по WAV | то же локальное превью на Mac (0 байт по сети во время записи); в выбранный LLM уходит только финальный текст |
 | LLM endpoint/ключ | `resolvedLLMBaseURL == ""` и `resolvedLLMAPIKey == ""` `[new]`: `aiProvider.effectiveLLMProvider(onDeviceLLMBackend: .none) == nil` → `AIProvider.resolveLLMBaseURL(provider: nil, …)` / `AIProvider.resolveLLMAPIKey(provider: nil, …)` возвращают `""` даже при сохранённых `groq_api_key` / `transcription_api_key` / `api_base_url`; фолбэка на `.openAICompatible` нет | `AIProvider.resolveLLMBaseURL(provider:apiBaseURL:)` / `AIProvider.resolveLLMAPIKey(provider:apiBaseURL:apiKey:transcriptionAPIKey:)` `[new]` с `provider = aiProvider.effectiveLLMProvider(onDeviceLLMBackend:)` `[new]` (`.gemini` → шим Google с тем же ключом, `.openAICompatible` → `api_base_url`) |
 | Settings → Processing → Context `Test` | кнопка `Test` в `ContextPromptCard` отключена с пояснением (спека 30 §6.5) `[new]`; `runTest()` дополнительно делает `guard appState.hasLLMBackend else { return }` до `makeAppContextService()` / `collectContext()` — ни скриншота, ни запроса | как сейчас |
 
@@ -1335,8 +1375,9 @@ Paste Again внутри окна восстановления совпадал�
    paste — 0.08 с.
 8. Таблица ошибок §2.10 (URLError-коды, NSUnderlyingError-обход глубины 8, учет
    `NetworkMonitor.isOnline`, `friendlyHTTPMessage`) воспроизведена.
-9. Realtime: два бэкенда за протоколом `RealtimeTranscriptBackend`, правила выбора
-   и fallback §4.6, производные 24 кГц PCM16 из рекордера, WAV 16 кГц для батча.
+9. Realtime: три бэкенда за протоколом `RealtimeTranscriptBackend` (два облачных
+   24 кГц + локальный `GigaAMLiveTranscriptionService` 16 кГц `[new]`), правила выбора
+   и fallback §4.6, PCM16 24 кГц / прямой 16 кГц из рекордера, WAV 16 кГц для батча.
 10. Command mode: автоматический/ручной интенты, reject-правила и тексты ошибок §2.6,
     prompt-подстановки §4.4, история хранит `command:automatic`/`command:manual`.
 11. История: Core Data-модель в коде, entity `PipelineHistoryEntry`, trim до 20,
@@ -1357,6 +1398,16 @@ Paste Again внутри окна восстановления совпадал�
     (без фолбэка на `.openAICompatible`); Context → `Test` недоступен и защищён
     guard `hasLLMBackend`; на macOS < 15 локальный режим недоступен до любого
     скачивания/загрузки моделей.
+17. `[new]` Локальное live-превью GigaAM-v4 (ADR-0013): ключ
+    `on_device_live_preview_enabled` (дефолт `true` в `AppSettingsDefaults`),
+    ветка `onDevice` в `startRealtimeStreamingIfEnabled()` проверяется до
+    `guard realtimeStreamingEnabled` и запускает `GigaAMLiveTranscriptionService`
+    (16 кГц через `setPCM16SampleRate`, `providesFinalTranscript == false`); на
+    `stopAndTranscribe()` превью отменяется до `audioRecorder.stopRecording` без
+    очистки `interimTranscript`, а финал всегда считается по WAV; при отмене по
+    `Esc` (`tearDownRealtimeService`) и при выключении тумблера во время записи
+    частота сбрасывается в `24_000` и оверлей очищается; в `onDevice + none`
+    строго 0 байт по сети.
 
 ---
 
@@ -1372,6 +1423,11 @@ Paste Again внутри окна восстановления совпадал�
 | `GigaAMModelCatalog.isRuntimeSupported` (macOS 15.0+ для CoreML8-весов) `[new]` | §4.14 |
 | `enum OnDeviceLLMBackend` + `llmProvider`, ключ `on_device_llm_backend` `[new]` | §1.8, §2.2, §2.3, §4.14 |
 | `enum GigaAMComputeMode`, ключ `gigaam_compute_mode` `[new]` | §2.2, §2.3, §4.14 |
+| `Sources/GigaAMLiveTranscriptionService.swift`, `GigaAMLiveTranscriptionService`, `TimingConfiguration`, `SampleTranscriber` `[new]` | §1.4, §2.1, §3, §4.6, §4.14 |
+| `RealtimeTranscriptBackend.preferredInputSampleRate`, `RealtimeTranscriptBackend.providesFinalTranscript` `[new]` | §1.4, §2.8, §4.6 |
+| `AudioRecorder.setPCM16SampleRate(_:)`, прямой поток 16 кГц без повторной конвертации `[new]` | §1.3, §2.8, §3, §4.2, §4.6 |
+| `GigaAMModelRuntime.transcribeSamples(_:computeMode:)` `[new]` | §1.4 |
+| `AppSettingsDefaults.onDeviceLivePreviewEnabled = true`, `AppState.onDeviceLivePreviewEnabled` (ключ `on_device_live_preview_enabled`) `[new]` | §1.4, §2.2, §2.3, §4.6, §4.14 |
 | `Sources/GigaAMModelCatalog.swift`, `GigaAMModelCatalog`, `GigaAMArtifactFile` `[new]` (+ константы `idleUnloadSeconds`, `minimumTimeoutSeconds`, `totalByteCount`, `maxWindowSamples`) | §1.4, §2.1 |
 | `Sources/GigaAMMelExtractor.swift`, `GigaAMMelExtractor`, `GigaAMMelFeatures` `[new]` | §1.4 |
 | `Sources/GigaAMTokenizer.swift`, `GigaAMTokenizer` `[new]` | §1.4 |

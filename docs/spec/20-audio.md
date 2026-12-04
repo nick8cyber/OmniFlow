@@ -1,6 +1,6 @@
 # Спецификация 20 — Аудио: захват, форматы, watchdog, уровень сигнала, устройства
 
-Референс: `Sources/AudioRecorder.swift`, `Sources/LiveAudioLevelNormalizer.swift`. Связанные файлы: `Sources/AppState.swift` (точки вызова, наблюдатели устройств, сохранение WAV), `Sources/RealtimeTranscriptionService.swift` / `Sources/GeminiLiveTranscriptionService.swift` (потребители realtime-потока, см. `10-transcription.md`).
+Референс: `Sources/AudioRecorder.swift`, `Sources/LiveAudioLevelNormalizer.swift`. Связанные файлы: `Sources/AppState.swift` (точки вызова, наблюдатели устройств, сохранение WAV), `Sources/RealtimeTranscriptionService.swift` / `Sources/GeminiLiveTranscriptionService.swift` / `Sources/GigaAMLiveTranscriptionService.swift` `[new]` (потребители realtime-потока, см. `10-transcription.md`, ADR-0013).
 
 Именование: очереди и OSLog-подсистема в референсе — `com.nick8cyber.omniflow.*`. В OmniFlow это аналоги с собственным bundle-id: паттерн `com.<team>.<app>.capture.session` и т.д. Ниже приведены значения референса — при переименовании меняется только префикс.
 
@@ -37,8 +37,9 @@
 | `failureReported` | `Bool = false` | отказ уже доложен |
 | `_recording` | `OSAllocatedUnfairLock<Bool>` (init false) | истинный флаг записи |
 | `liveLevelNormalizerLock` | `OSAllocatedUnfairLock<LiveAudioLevelNormalizer>` | нормализатор уровня |
-| `recordingConverterLock` | `OSAllocatedUnfairLock<AVAudioConverter?>` (nil) | конвертер файловой ветки |
-| `pcm16ConverterLock` | `OSAllocatedUnfairLock<AVAudioConverter?>` (nil) | конвертер realtime-ветки |
+| `recordingConverterCache` | `LockedConverterCache` | кэш конвертера файловой ветки |
+| `pcm16ConverterCache` | `LockedConverterCache` | кэш конвертера realtime-ветки |
+| `pcm16SampleRateLock` `[new]` | `OSAllocatedUnfairLock<Int>` (init `AudioRecorder.realtimeSampleRate` = `24_000`) | текущая частота исходящего PCM16-потока (`setPCM16SampleRate(_:)` `[new]`) |
 
 Публикуемые свойства:
 - `@Published var isRecording = false` — зеркалирует `_recording`, обновляется ТОЛЬКО на main queue.
@@ -47,10 +48,11 @@
 Колбэки (назначаются до `startRecording`):
 - `var onRecordingReady: (() -> Void)?` — вызывается на main queue (п. 5).
 - `var onRecordingFailure: ((Error) -> Void)?` — вызывается на main queue (п. 6).
-- `var onPCM16Samples: ((Data) -> Void)?` — вызывается на `sampleBufferQueue`, чанк PCM16 для realtime-сокета (п. 3.2).
+- `var onPCM16Samples: ((Data) -> Void)?` — вызывается на `sampleBufferQueue`, чанк PCM16 для realtime-сокета или локального live-превью (16 кГц или 24 кГц согласно `setPCM16SampleRate(_:)` `[new]`, п. 3.2).
 
-Константы:
-- `static let realtimeSampleRate = 24_000` — sample rate исходящего PCM-потока.
+Константы и управление частотой:
+- `static let realtimeSampleRate = 24_000` — дефолтный sample rate исходящего PCM-потока (облачные WebSocket).
+- `func setPCM16SampleRate(_ sampleRate: Int)` `[new]` — при `sampleRate > 0` обновляет `pcm16SampleRateLock`; если частота изменилась, вызывает `pcm16ConverterCache.reset()`. Вызывается в `AppState.start(realtimeService:)` с `service.preferredInputSampleRate` (`16_000` для GigaAM-v4, `24_000` для облачных) и сбрасывается обратно на `AudioRecorder.realtimeSampleRate` в `tearDownRealtimeService()` и при ранней отмене превью в `stopAndTranscribe()`.
 - `static let watchdogTimeout: TimeInterval = 2.0`.
 - `static let sampleRateLogLimit = 40` — логировать первые N буферов.
 - OSLog: `OSLog(subsystem: "com.nick8cyber.omniflow", category: "Recording")`.
@@ -61,15 +63,20 @@
 private let recordingTargetFormat: AVAudioFormat = AVAudioFormat(
     commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true)!
 
+private let pcm16Format16k: AVAudioFormat = AVAudioFormat(         // [new] ADR-0013
+    commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true)!
+
 private let pcm16TargetFormat: AVAudioFormat = AVAudioFormat(
     commonFormat: .pcmFormatInt16,
     sampleRate: Double(AudioRecorder.realtimeSampleRate),  // 24_000
     channels: 1, interleaved: true)!
 ```
 
-ДВА независимых конвейера из одного и того же входного буфера:
-1. **Файловая ветка** → `recordingTargetFormat` (Int16 / 16 000 Гц / mono / interleaved) → временный WAV.
-2. **Realtime-ветка** → `pcm16TargetFormat` (Int16 / 24 000 Гц / mono / interleaved) → `onPCM16Samples(Data)` (сырые байты Int16 little-endian, без заголовка).
+ДВА конвейера из одного и того же входного буфера:
+1. **Файловая ветка** → `recordingTargetFormat` (Int16 / 16 000 Гц / mono / interleaved) → временный WAV; `appendSampleBufferToFile(_:)` возвращает записанный `AVAudioPCMBuffer` (`16 kHz mono Int16`) `[new]`.
+2. **Realtime-ветка** → `onPCM16Samples(Data)` (сырые байты Int16 little-endian, без заголовка):
+   - при `pcm16SampleRate == 16_000` `[new]` (локальное превью GigaAM-v4, ADR-0013) — **нулевой лишний ресемплинг**: байты `int16ChannelData[0]` берутся напрямую из буфера, возвращённого `appendSampleBufferToFile(_:)`, без второго вызова `AVAudioConverter`;
+   - при `24_000` (или другой частоте) — конвертация через `pcm16ConverterCache` в `pcm16TargetFormat` (или формат с запрошенной частотой, предсозданный `pcm16Format16k` доступен для 16 кГц).
 
 ### 1.3 Очереди и реэнтрантность
 
@@ -125,7 +132,7 @@ private let pcm16TargetFormat: AVAudioFormat = AVAudioFormat(
 ```
 
 конструктор: `AVAudioFile(forWriting:outputURL, settings:, commonFormat: .pcmFormatInt16, interleaved: true)`.
-- Если `sourceFormat == targetFormat`, буфер пишется как есть; иначе через конвертер (п. 3.1). `recordedFrameCount += outputBuffer.frameLength`.
+- Если `sourceFormat == targetFormat`, буфер пишется как есть; иначе через конвертер (п. 3.1). `recordedFrameCount += outputBuffer.frameLength`. Метод `appendSampleBufferToFile(_:)` возвращает `outputBuffer` (`16 kHz mono Int16`) `[new]`, чтобы `emitPCM16IfNeeded` мог переиспользовать его при `pcm16SampleRate == 16_000` без повторной конвертации.
 - Файл финализируется присваиванием `activeAudioFile = nil` (в `finishAudioFileLocked`, дренаж очереди — `sampleBufferQueue.sync`).
 - «Файл валиден» = `!discard && recordedFrameCount > 0 && fileWriteError == nil`. Иначе URL возвращается как nil и файл удаляется.
 
@@ -133,9 +140,11 @@ private let pcm16TargetFormat: AVAudioFormat = AVAudioFormat(
 
 ## 3. Конвертация
 
-### 3.1 Файловая ветка (`convertRecordingBuffer`)
+### 3.1 Файловая ветка (`convertRecordingBuffer` и `LockedConverterCache`)
 
-- Конвертер кэшируется под `recordingConverterLock`: если существует и `existing.inputFormat == sourceFormat` — переиспользуется; иначе создаётся новый `AVAudioConverter(from: sourceFormat, to: recordingTargetFormat)` и записывается на место старого. Т.е. **пересоздание ровно при смене входного формата** (например, устройство сменило частоту на лету).
+- Конвертер кэшируется в `LockedConverterCache` (`recordingConverterCache` / `pcm16ConverterCache`): `get(matching sourceFormat: AVAudioFormat, target: AVAudioFormat) -> AVAudioConverter?` **обязан проверять И входной, И выходной формат** `[new]`:
+  `if let converter, converter.inputFormat == sourceFormat, converter.outputFormat == target { return converter }`
+  Иначе создаётся новый `AVAudioConverter(from: sourceFormat, to: target)` и записывается на место старого. Проверка `outputFormat == target` исключает возврат устаревшего конвертера после смены `pcm16SampleRate` (например, между 16 кГц и 24 кГц).
 - Если конвертер создать не удалось — `.failedToBeginFileRecording("Could not create recording converter.")`.
 - `convertBuffer(from:using:to:)` (общая для обеих веток):
   - ёмкость выходного буфера: `ceil(frameLength * targetRate/sourceRate) + 32` кадров;
@@ -145,10 +154,10 @@ private let pcm16TargetFormat: AVAudioFormat = AVAudioFormat(
 
 ### 3.2 Realtime-ветка (`emitPCM16IfNeeded`)
 
-- Выполняется после записи в файл, только если `onPCM16Samples != nil`.
-- Вход валидируется тем же `validatedPCMBufferFormat` (только PCM, >0 каналов, >0 Гц); при невалидности — тихий return.
-- Кэш конвертера `pcm16ConverterLock` — аналогично п. 3.1, цель `pcm16TargetFormat` (24 кГц).
-- Выход: `outputBuffer.int16ChannelData![0]`, `Data(bytes:count: frameLength * MemoryLayout<Int16>.size)` → `handler(data)`. Данные идут БЕЗ WAV-заголовка, потоковая нарезка по буферам.
+- Выполняется после `let recorded16kBuffer = try appendSampleBufferToFile(pcmBuffer)` `[new]`, только если `onPCM16Samples != nil` (с защитой от реэнтрантности через `pcm16ForwardingLock`).
+- Читает текущую частоту `targetSampleRate` из `pcm16SampleRateLock` `[new]`.
+- **Прямой путь `16_000` Гц (нулевой лишний ресемплинг)** `[new]` (ADR-0013): если `targetSampleRate == 16_000`, берёт `recorded16kBuffer.int16ChannelData![0]` напрямую (`byteCount = Int(recorded16kBuffer.frameLength) * MemoryLayout<Int16>.size`, при `byteCount > 0`) и вызывает `handler(data)` **без второго вызова `AVAudioConverter`**.
+- **Конвертируемый путь (`24_000` Гц или иная частота):** вход валидируется `validatedPCMBufferFormat` (только PCM, >0 каналов, >0 Гц; при невалидности — тихий return); целевой формат — `pcm16TargetFormat` (для `24_000`), `pcm16Format16k` (для `16_000`, если прямой буфер не передан) или `AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: Double(targetSampleRate), channels: 1, interleaved: true)`; кэш конвертера `pcm16ConverterCache.get(matching: sourceFormat, target: targetFormat)` (проверка и `inputFormat`, и `outputFormat` `[new]`) → `convertRecordingBuffer` → `outputBuffer.int16ChannelData![0]`, `Data(bytes:count: frameLength * MemoryLayout<Int16>.size)` → `handler(data)`. Данные идут БЕЗ WAV-заголовка, потоковая нарезка по буферам.
 
 ### 3.3 Валидация входного формата (`validatedPCMBufferFormat`)
 
@@ -366,7 +375,7 @@ AudioRecorder (`updateAudioLevel`): RMS считается из того же с
 
 ### 10.6 `captureOutput(_:didOutput:from:)`
 
-Порядок: `guard _recording` → `appendSampleBufferToFile` (при ошибке: зафиксировать `fileWriteError`, лог, `reportRecordingFailure`, return) → `emitPCM16IfNeeded` → инкремент `_bufferCount` → `updateAudioLevel` (лог первых 40 буферов: `"buffer #N at X.XXXms, rms=…"`) → условный `onRecordingReady`.
+Порядок: `guard _recording` → `let recorded16kBuffer = try appendSampleBufferToFile(pcmBuffer)` `[new]` (при ошибке: зафиксировать `fileWriteError`, лог, `reportRecordingFailure`, return) → `emitPCM16IfNeeded(pcmBuffer, recorded16kBuffer: recorded16kBuffer)` `[new]` → инкремент `_bufferCount` → `updateAudioLevel` (лог первых 40 буферов: `"buffer #N at X.XXXms, rms=…"`) → условный `onRecordingReady`.
 
 ---
 
@@ -386,12 +395,25 @@ AudioRecorder (`updateAudioLevel`): RMS считается из того же с
 ## 12. Чек-лист «что должно получиться в коде»
 
 - [ ] `AVCaptureSession` + `AVCaptureAudioDataOutput`, делегат на отдельной serial-очереди; session-очередь — владелец всей сессии; `DispatchSpecificKey<UInt8>` для безопасного sync.
-- [ ] Две целевые константы: файл Int16/16000/mono/interleaved; realtime Int16/24000 (`static realtimeSampleRate = 24_000`), из одного входного буфера.
-- [ ] Временный WAV `<UUID>.wav` во временной папке; `AVAudioFile` создаётся на первом буфере; файл засчитывается только при `recordedFrameCount > 0` и отсутствии ошибки записи.
-- [ ] `AVAudioConverter` кэшируется раздельно для файловой и realtime веток; пересоздаётся при смене `inputFormat`; выходная ёмкость `ceil(ratio*n)+32`; single-shot convert с `.haveData`/`.noDataNow`.
+- [ ] Две целевые константы: файл Int16/16000/mono/interleaved; realtime Int16/24000 (`static realtimeSampleRate = 24_000`) + предсозданный `pcm16Format16k` `[new]`, из одного входного буфера.
+- [ ] Временный WAV `<UUID>.wav` во временной папке; `AVAudioFile` создаётся на первом буфере; файл засчитывается только при `recordedFrameCount > 0` и отсутствии ошибки записи; `appendSampleBufferToFile(_:)` возвращает записанный `AVAudioPCMBuffer` (`16 kHz mono Int16`) `[new]`.
+- [ ] `LockedConverterCache.get(matching:target:)` проверяет **и** `converter.inputFormat == sourceFormat`, **и** `converter.outputFormat == target` `[new]`; выходная ёмкость `ceil(ratio*n)+32`; single-shot convert с `.haveData`/`.noDataNow`.
+- [ ] `[new]` `pcm16SampleRateLock` + `setPCM16SampleRate(_:)` (сброс `pcm16ConverterCache` при смене частоты); при `16_000` Гц `emitPCM16IfNeeded` переиспользует `int16ChannelData[0]` из буфера `appendSampleBufferToFile` напрямую без второго вызова `AVAudioConverter` (ADR-0013).
 - [ ] Watchdog 2.0 с по росту `_bufferCount`; при прерывании сессии watchdog заморожен; по истечении — `noAudioBuffersReceived`.
 - [ ] `wasInterrupted` → ждём; `interruptionEnded` → перезапуск watchdog; `runtimeError` → отказ. Отказ атомарный (single-shot), temp-файл удаляется, UI-колбэки на main.
 - [ ] `onRecordingReady` — по первому буферу с `rms > 0`, один раз за запись, на main.
 - [ ] RMS-формулы для Float32/Float64/Int16 (/32768)/Int32 (/2147483648); RMS по всем буферам AudioBufferList.
 - [ ] `LiveAudioLevelNormalizer` со всеми 13 константами, floor/ceiling-адаптацией, гейтами 0.06/0.12/3дБ и атакой/релизом 0.45/0.12.
 - [ ] Устройства: DiscoverySession с версионными типами, дедуп по `uniqueID`, сортировка по имени, `"default"` → `AVCaptureDevice.default(for: .audio)` → первый найденный; подписки на connected/disconnected (только `.audio`), обновление на main.
+
+---
+
+## Новые сущности / New Entities
+
+| Сущность | Раздел |
+|---|---|
+| `AudioRecorder.pcm16SampleRateLock` (`OSAllocatedUnfairLock<Int>`) `[new]` | §1.1, §3.2 |
+| `AudioRecorder.setPCM16SampleRate(_ sampleRate: Int)` `[new]` | §1.1, §3.2 |
+| `AudioRecorder.pcm16Format16k` (`16_000 Hz`, mono, Int16 interleaved) `[new]` | §1.2, §3.2 |
+| Проверка `converter.outputFormat == target` в `LockedConverterCache.get(matching:target:)` `[new]` | §3.1, §3.2 |
+| Прямой 16 kHz путь в `emitPCM16IfNeeded` с переиспользованием буфера из `appendSampleBufferToFile(_:)` `[new]` | §1.2, §2, §3.2, §10.6 |

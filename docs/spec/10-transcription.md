@@ -1,6 +1,6 @@
 # Спецификация 10 — Транскрипция: провайдеры, протоколы, роутинг
 
-Референс: OmniFlow, `Sources/TranscriptionService.swift`, `Sources/RealtimeTranscriptionService.swift`, `Sources/RealtimeTranscriptBackend.swift`, `Sources/GeminiTranscription.swift`, `Sources/GeminiLiveTranscription.swift`, `Sources/GeminiLiveTranscriptionService.swift`, `Sources/AppState.swift` (роутинг), `Sources/AudioRecorder.swift` (форматы аудио).
+Референс: OmniFlow, `Sources/TranscriptionService.swift`, `Sources/RealtimeTranscriptionService.swift`, `Sources/RealtimeTranscriptBackend.swift`, `Sources/GeminiTranscription.swift`, `Sources/GeminiLiveTranscription.swift`, `Sources/GeminiLiveTranscriptionService.swift`, `Sources/GigaAMLiveTranscriptionService.swift` `[new]`, `Sources/AppState.swift` (роутинг), `Sources/AudioRecorder.swift` (форматы аудио).
 
 Все сетевые вызовы транскрипции идут через `LLMAPITransport` (см. `11-postprocessing.md`, раздел «LLMAPITransport»): ephemeral `URLSession` на каждый запрос, кэш выключен, таймауты синхронизированы с `URLRequest.timeoutInterval`.
 
@@ -16,7 +16,7 @@
 | Батч Gemini (Interactions API) | `gemini-*-transcribe*`, кроме `*-live` | `POST {base}/interactions`, JSON с inline base64-аудио |
 | OpenAI Realtime WebSocket | модель из настройки `realtime_streaming_model` | WebSocket `wss://.../v1/realtime?intent=transcription` |
 | Gemini Live WebSocket | `gemini-*-transcribe-live` | WebSocket BidiGenerateContent |
-| Локальный GigaAM-v4 CoreML `[new]` | `gigaam-v4-e2e-rnnt` (`GigaAMModelCatalog.handlesModel` `[new]`) | без сети: WAV → log-mel → CoreML Encoder → жадный RNN-T (§8) |
+| Локальный GigaAM-v4 CoreML `[new]` | `gigaam-v4-e2e-rnnt` (`GigaAMModelCatalog.handlesModel` `[new]`) | без сети: локальное live-превью 16 кГц PCM16 во время записи (§8.8, ADR-0013) + авторитетный финал по WAV (§8.1–8.7) |
 
 ### 1.1. Развилка провайдера (`ai_provider`)
 
@@ -40,7 +40,9 @@
 
 - **транспорт**: `setAIProvider(.onDevice)` ставит `transcription_model =
   AIProvider.onDeviceBatchModel` (`"gigaam-v4-e2e-rnnt"`) `[new]`; распознавание идёт
-  локально (§8), ключ и `baseURL` не нужны; realtime не стартует (§7.2);
+  локально (§8), ключ и `baseURL` не нужны; облачный realtime WebSocket не стартует,
+  но при `on_device_live_preview_enabled == true` (дефолт) работает локальное
+  live-превью в оверлее (§7.2, §8.8, ADR-0013);
 - **LLM-бэкенд**: `OnDeviceLLMBackend` `[new]` (`on_device_llm_backend`, дефолт `none`);
   `skipsLLMCleanup(geminiTranscriptionMode:onDeviceLLMBackend:)` → `true` при `none`
   (пунктуация и регистр встроены в E2E-модель), в гибриде — `false`;
@@ -53,7 +55,7 @@
 
 Аудио от `AudioRecorder`:
 - **Файл для батч-загрузки**: нормализованный WAV, PCM16 mono, 16 000 Гц (`recordingTargetFormat`).
-- **Realtime-поток**: PCM16 mono, **24 000 Гц** — `AudioRecorder.realtimeSampleRate = 24_000` (константа). Колбэк `onPCM16Samples: ((Data) -> Void)?` отдаёт чанки 16-bit little-endian PCM; внутри чанков объявленный sample rate — 24 кГц.
+- **Realtime-поток**: PCM16 mono, частота задаётся активным `RealtimeTranscriptBackend.preferredInputSampleRate` `[new]` через `AudioRecorder.setPCM16SampleRate(_:)` `[new]`: **24 000 Гц** (`AudioRecorder.realtimeSampleRate = 24_000`) для облачных WebSocket и **16 000 Гц** (`GigaAMModelCatalog.sampleRate = 16_000`) напрямую из буфера WAV-ветки для `GigaAMLiveTranscriptionService` `[new]` (без второго вызова `AVAudioConverter`, спека 20 §3.2). Колбэк `onPCM16Samples: ((Data) -> Void)?` отдаёт чанки 16-bit little-endian PCM.
 
 ---
 
@@ -66,21 +68,37 @@ protocol RealtimeTranscriptBackend: AnyObject {
     /// Partial transcript updates, delivered on the main queue.
     var onPartialUpdate: ((String) -> Void)? { get set }
 
+    /// Sample rate (Hz) of 16-bit LE mono PCM expected by `appendPCM16(_:)`.
+    var preferredInputSampleRate: Int { get }   // [new]
+
+    /// Whether `commitAndAwaitFinal()` returns the authoritative final transcript.
+    /// `false` for preview-only local backends whose final comes from the WAV file.
+    var providesFinalTranscript: Bool { get }   // [new]
+
     func start() throws
     func appendPCM16(_ data: Data)
     func commitAndAwaitFinal() async throws -> String
     func cancel()
 }
+
+extension RealtimeTranscriptBackend {           // [new]
+    /// Литерал 24_000 (совпадает с AudioRecorder.realtimeSampleRate):
+    /// RealtimeTranscriptBackend.swift входит в TEST_PRODUCTION_SOURCES, AudioRecorder.swift — нет.
+    var preferredInputSampleRate: Int { 24_000 }
+    var providesFinalTranscript: Bool { true }
+}
 ```
 
 Семантика контракта:
-- `start()` — открыть сокет, выполнить рукопожатие/настройку сессии. Бросает синхронную ошибку (например, невалидный базовый URL).
-- `appendPCM16(_:)` — отправить чанк 16-bit LE PCM. Вызывающий (AppState) подписывает `audioRecorder.onPCM16Samples` на это. Реализация обязана молча игнорировать вызов после `cancel()` и пустые данные.
-- `commitAndAwaitFinal()` — сигнал конца диктовки; suspend до финального транскрипта. Бросает `CancellationError` при отмене, `serverError` при ошибке сервера, `closedBeforeFinal` если сокет закрылся без финала.
-- `cancel()` — закрыть сокет и оборвать ожидание. Должен быть идемпотентным («safe to call multiple times»).
+- `preferredInputSampleRate` `[new]` — требуемая частота входящего PCM16-потока (дефолт `24_000` для облачных сокетов; `16_000` для `GigaAMLiveTranscriptionService` `[new]`). `AppState.start(realtimeService:)` передаёт её в `audioRecorder.setPCM16SampleRate(_:)` до подписки `onPCM16Samples`.
+- `providesFinalTranscript` `[new]` — признак того, что сервис возвращает авторитетный финал из `commitAndAwaitFinal()` (дефолт `true`). При `false` (`GigaAMLiveTranscriptionService`) `AppState.stopAndTranscribe()` отменяет сервис сразу при остановке записи (сохраняя последний `interimTranscript` в оверлее на время `.transcribing`), а `resolveRawTranscript` не ждёт 6-секундный `LiveFinishDecision` и идёт напрямую в батч по WAV.
+- `start()` — открыть сокет / запустить фоновый цикл локального превью. Бросает синхронную ошибку (например, невалидный базовый URL).
+- `appendPCM16(_:)` — принять чанк 16-bit LE PCM на частоте `preferredInputSampleRate`. Вызывающий (`AppState`) подписывает `audioRecorder.onPCM16Samples` на это. Реализация обязана молча игнорировать вызов до `start()`, после `cancel()`/`commitAndAwaitFinal()` и пустые данные.
+- `commitAndAwaitFinal()` — сигнал конца диктовки; suspend до финального транскрипта (облачные сервисы: `CancellationError` при отмене, `serverError` при ошибке сервера, `closedBeforeFinal` если сокет закрылся без финала; `GigaAMLiveTranscriptionService` вызывает `cancel()` и возвращает `""`).
+- `cancel()` — закрыть сокет / остановить фоновый цикл и оборвать ожидание. Должен быть идемпотентным («safe to call multiple times»).
 - `onPartialUpdate` — промежуточный текст, доставляется на main queue.
 
-Две реализации: `RealtimeTranscriptionService` (OpenAI-совместимый realtime) и `GeminiLiveTranscriptionService` (Gemini Live API).
+Три реализации: `RealtimeTranscriptionService` (OpenAI-совместимый realtime, `24_000` / `true`), `GeminiLiveTranscriptionService` (Gemini Live API, `24_000` / `true`) и `GigaAMLiveTranscriptionService` `[new]` (локальное live-превью CoreML, `16_000` / `false`, §8.8).
 
 Общие типы ошибок (объявлены в `RealtimeTranscriptionService.swift`, используются обеими реализациями):
 
@@ -818,8 +836,9 @@ return RealtimeTranscriptionError.serverError(
 
 ### 7.1. Настройки
 
-- `realtimeStreamingEnabled` — UserDefaults `"realtime_streaming_enabled"` (Bool).
+- `realtimeStreamingEnabled` — UserDefaults `"realtime_streaming_enabled"` (Bool, для облачных сокетов).
 - `realtimeStreamingModel` — UserDefaults `"realtime_streaming_model"` (String, модель стрима; может отличаться от батчевой `transcriptionModel`).
+- `onDeviceLivePreviewEnabled` `[new]` — UserDefaults `"on_device_live_preview_enabled"` (Bool, дефолт `AppSettingsDefaults.onDeviceLivePreviewEnabled` = `true` `[new]`; управляет локальным live-превью для GigaAM-v4 независимо от `realtimeStreamingEnabled`, ADR-0013).
 - `resolvedTranscriptionBaseURL` = trim(`transcriptionAPIURL`), если непуст, иначе `apiBaseURL` (LLM-базовый URL).
 - `resolvedTranscriptionAPIKey` = trim(`transcriptionAPIKey`), если непуст, иначе `apiKey` (LLM-ключ).
 - `resolvedTranscriptionLanguage` = `transcriptionLanguage`, нормализованный в нижний регистр и проверенный по списку допустимых кодов (`normalizeTranscriptionLanguage`); пустой/недопустимый → `nil`.
@@ -828,10 +847,20 @@ return RealtimeTranscriptionError.serverError(
 
 ```swift
 private func startRealtimeStreamingIfEnabled() {
+    // 0. [new] Локальная модель GigaAM-v4 (проверяется ДО guard realtimeStreamingEnabled):
+    //    никаких облачных WebSocket — аудио не покидает Mac (ADR-0012 / ADR-0013).
+    if aiProvider == .onDevice || GigaAMModelCatalog.handlesModel(transcriptionModel) {
+        guard onDeviceLivePreviewEnabled,
+              GigaAMModelCatalog.isRuntimeSupported,
+              gigaAMModelManager.state == .ready,
+              !gigaAMModelManager.isDeleting else {
+            return
+        }
+        start(realtimeService: GigaAMLiveTranscriptionService(computeMode: gigaAMComputeMode))
+        return
+    }
+
     guard realtimeStreamingEnabled else { return }
-    // 0. [new] Локальная модель GigaAM-v4: никаких WebSocket — аудио не покидает Mac.
-    guard aiProvider != .onDevice,
-          !GigaAMModelCatalog.handlesModel(transcriptionModel) else { return }
     let model = realtimeStreamingModel.trimmingCharacters(in: .whitespacesAndNewlines)
 
     // 1. Gemini live-модель — стримить именно её.
@@ -840,7 +869,7 @@ private func startRealtimeStreamingIfEnabled() {
         return
     }
 
-    // 2. Батчевый Gemini-модель транскрипции: OpenAI-совместимый сокет
+    // 2. Батчевая Gemini-модель транскрипции: OpenAI-совместимый сокет
     //    не аутентифицируется Gemini-ключом — не открывать заведомо мёртвое соединение.
     guard !GeminiTranscription.handlesModel(transcriptionModel) else {
         os_log(.info, log: recordingLog, "realtime streaming skipped — Gemini transcription is file-based")
@@ -858,23 +887,25 @@ private func startRealtimeStreamingIfEnabled() {
         model: model,
         language: resolvedTranscriptionLanguage
     )
-    start(service: RealtimeTranscriptionService(config: config))
+    start(realtimeService: RealtimeTranscriptionService(config: config))
 }
 ```
 
-`startGeminiLiveStreaming(model:)` строит `GeminiLiveTranscriptionService.Configuration(baseURL: resolvedTranscriptionBaseURL, apiKey: resolvedTranscriptionAPIKey, model: model, customVocabulary: customVocabulary, sampleRate: AudioRecorder.realtimeSampleRate)`.
+`startGeminiLiveStreaming(model:)` строит `GeminiLiveTranscriptionService.Configuration(baseURL: resolvedTranscriptionBaseURL, apiKey: resolvedTranscriptionAPIKey, model: model, customVocabulary: customVocabulary, sampleRate: AudioRecorder.realtimeSampleRate, transcriptionMode: geminiTranscriptionMode, language: resolvedTranscriptionLanguage)`.
 
 Итоговая матрица выбора:
 
-| `realtimeStreamingModel` | Батчевая `transcriptionModel` | Что стартует |
+| `realtimeStreamingModel` / флаг | Батчевая `transcriptionModel` / провайдер | Что стартует |
 |---|---|---|
-| любой | `gigaam-v4-e2e-rnnt` или `aiProvider == .onDevice` `[new]` | **ничего** — realtime скип, только локальный GigaAM-v4 (§8) |
-| `gemini-*-transcribe-live` | любой | **Gemini Live** (стрим) |
-| другое / пустое | `gemini-*-transcribe*` (не live) | **ничего** — realtime скип, только батч Gemini |
-| другое / пустое | не-Gemini | **OpenAI Realtime** |
-| realtime выключен | любой | только батч |
+| любой (`on_device_live_preview_enabled == true`, ОС ≥ 15, `.ready`, `!isDeleting`) | `gigaam-v4-e2e-rnnt` или `aiProvider == .onDevice` `[new]` | **`GigaAMLiveTranscriptionService`** `[new]` (локальное превью 16 кГц, 0 байт по сети) + финал из WAV |
+| любой (`on_device_live_preview_enabled == false` или модель не готова / удаляется / ОС < 15) | `gigaam-v4-e2e-rnnt` или `aiProvider == .onDevice` `[new]` | **ничего** — только локальный батч по WAV (§8) |
+| `gemini-*-transcribe-live` (`realtimeStreamingEnabled == true`) | любой облачный | **Gemini Live** (стрим 24 кГц) |
+| другое / пустое (`realtimeStreamingEnabled == true`) | `gemini-*-transcribe*` (не live) | **ничего** — realtime скип, только батч Gemini |
+| другое / пустое (`realtimeStreamingEnabled == true`) | не-Gemini облачный | **OpenAI Realtime** (стрим 24 кГц) |
+| `realtimeStreamingEnabled == false` | любой облачный | только батч |
 
-`start(service:)`: `try service.start()`; при ошибке — лог, realtime-сервис не сохраняется (диктовка продолжается в батч). При успехе: `realtimeService = service`, подписка `audioRecorder.onPCM16Samples = { [weak service] data in service?.appendPCM16(data) }`.
+`start(realtimeService:)`: `try service.start()`; при ошибке — лог, realtime-сервис не сохраняется (диктовка продолжается в батч). При успехе: `realtimeService = service`, подписка `service.onPartialUpdate = { [weak self] text in self?.overlayManager.updateInterimTranscript(text) }`, **перед подпиской аудио вызывается `audioRecorder.setPCM16SampleRate(service.preferredInputSampleRate)` `[new]`**, затем `audioRecorder.onPCM16Samples = { [weak service] data in service?.appendPCM16(data) }`.
+`tearDownRealtimeService()`: `audioRecorder.onPCM16Samples = nil`, `audioRecorder.setPCM16SampleRate(AudioRecorder.realtimeSampleRate)` `[new]`, `realtimeService?.cancel()`, `realtimeService = nil`, `overlayManager.updateInterimTranscript("")`.
 
 ### 7.3. Остановка записи: `resolveRawTranscript`
 
@@ -898,21 +929,25 @@ private static func resolveRawTranscript(
      RMS × 3, абсолютный минимум 0.003); нормализованный уровень тут не годится —
      он подтягивает шум до «слышимого» (лог «recording effectively empty …»);
    - `sessionPeakAudioLevel < silencePeakLevelThreshold (0.03)` — цифровая тишина.
-1. Если realtime-сервис есть: `try Task.checkCancellation()`; `withTaskCancellationHandler { try await realtimeService.commitAndAwaitFinal() } onCancel: { realtimeService.cancel() }`.
-   - `CancellationError` → пробросить наверх (вся сессия отменяется).
-   - **Любая другая ошибка** (serverError, notConnected) → фоллбек: `try await fileService.transcribe(fileURL: fileURL)` (батч по файлу WAV).
-   - Успех с непустым текстом → вернуть текст.
-   - Успех с **пустым** текстом: если пик уровня микрофона за сессию
-     `peakAudioLevel < silencePeakLevelThreshold (0.03)` — вернуть `""` (чистая
-     тишина: «Nothing to transcribe» без запросов); иначе — батч по WAV: Live-сессия
-     могла не состояться, а речь осталась в файле (паритет вин-версии «Live wins,
-     else WAV»; пик уровня копится в `AppState.sessionPeakAudioLevel` из
-     подписки на `audioRecorder.$audioLevel`).
+1. Если realtime-сервис есть:
+   - `[new]` **Превью-бэкенд без финала (`!realtimeService.providesFinalTranscript`)**: вызывает `realtimeService.cancel()` и переходит напрямую к `fileService.transcribe(fileURL: fileURL)` (без 6-секундного `LiveFinishDecision`, ADR-0013).
+   - Иначе (`providesFinalTranscript == true`): `try Task.checkCancellation()`; `withTaskCancellationHandler { try await realtimeService.commitAndAwaitFinal() } onCancel: { realtimeService.cancel() }`.
+     - `CancellationError` → пробросить наверх (вся сессия отменяется).
+     - **Любая другая ошибка** (serverError, notConnected) → фоллбек: `try await fileService.transcribe(fileURL: fileURL)` (батч по файлу WAV).
+     - Успех с непустым текстом → вернуть текст.
+     - Успех с **пустым** текстом: если пик уровня микрофона за сессию
+       `peakAudioLevel < silencePeakLevelThreshold (0.03)` — вернуть `""` (чистая
+       тишина: «Nothing to transcribe» без запросов); иначе — батч по WAV: Live-сессия
+       могла не состояться, а речь осталась в файле (паритет вин-версии «Live wins,
+       else WAV»; пик уровня копится в `AppState.sessionPeakAudioLevel` из
+       подписки на `audioRecorder.$audioLevel`).
 2. Если realtime-сервиса нет → сразу `fileService.transcribe(fileURL:)`.
 
-Батч-фоллбек идёт через retry-политику §3.3 (3 попытки, transient-only).
+Батч-фоллбек идёт через retry-политику §3.3 (3 попытки для облака, 1 попытка для GigaAM, transient-only).
 
-Плюс санитарные проверки AppState вокруг: перед коммитом `activeRealtime = realtimeService; realtimeService = nil; audioRecorder.onPCM16Samples = nil`; после завершения задачи — `defer { activeRealtime?.cancel() }`.
+Плюс санитарные проверки `AppState` вокруг:
+- `[new]` В `stopAndTranscribe()` **до** `audioRecorder.stopRecording`: если `let service = realtimeService, !service.providesFinalTranscript`, сразу отцепляет `audioRecorder.onPCM16Samples = nil`, сбрасывает `audioRecorder.setPCM16SampleRate(AudioRecorder.realtimeSampleRate)`, вызывает `service.cancel()` и обнуляет `realtimeService = nil`, **не очищая** `overlayManager.updateInterimTranscript("")` — оверлей удерживает последний текст на время короткой `.transcribing`.
+- В `handleStoppedRecording` перед коммитом облачного сервиса: `activeRealtime = realtimeService; realtimeService = nil; audioRecorder.onPCM16Samples = nil`; после завершения задачи — `defer { activeRealtime?.cancel() }`.
 
 После получения `rawTranscript` конвейер продолжается: `parseTranscriptCommands` → пост-обработка (см. `11-postprocessing.md`).
 
@@ -1111,6 +1146,63 @@ pre-emphasis и без нормализации амплитуды.
   (спека 00 §2.10).
 - История и повтор (`retryTranscription(item:)`, `retryLastRecording()`, Setup-тест)
   идут через `makeTranscriptionService()` и автоматически получают локальный путь.
+- **`transcribeSamples(_ samples: [Float], computeMode: GigaAMComputeMode) async throws -> String`** `[new]` (ADR-0013, для локального live-превью §8.8):
+  - первой строкой проверяет `GigaAMModelCatalog.isRuntimeSupported` (при `false` бросает `TranscriptionError.localModelInvalid(GigaAMModelCatalog.unsupportedRuntimeMessage)`);
+  - увеличивает `activeTranscriptions += 1` и отменяет таймер простоя (`cancelIdleUnloadTimer()`); в `defer` уменьшает `activeTranscriptions -= 1` и при `activeTranscriptions == 0 && loadedBackend != nil` заново планирует 300-секундную авто-выгрузку (`scheduleIdleUnload()`);
+  - вызывает `try Task.checkCancellation()`, затем `let (backend, tokenizer) = try ensureLoaded(computeMode: computeMode)` **до** второго `try Task.checkCancellation()` — так дорогой холодный прогрев CoreML/ANE сохраняется в `loadedBackend` даже при ранней отмене задачи превью;
+  - запускает `try GigaAMTranscriber.transcribe(samples: samples, backend: backend, tokenizer: tokenizer)` и пишет статичный лог длительности и числа сэмплов в `localTranscriptionLog` (без текста и путей).
+
+### 8.8. Локальное live-превью во время записи (`GigaAMLiveTranscriptionService`, ADR-0013) `[new]`
+
+Файл `Sources/GigaAMLiveTranscriptionService.swift` `[new]` (импорты только `Foundation`, `Accelerate`, `os`; входит в `TEST_PRODUCTION_SOURCES`, спека 33 §1). Локальный `os_log` — `private let localTranscriptionLog = OSLog(subsystem: "com.nick8cyber.omniflow", category: "LocalTranscription")` (только статичные сообщения, размеры и длительности, без текста и путей).
+
+**Контракт и зависимости:**
+- `final class GigaAMLiveTranscriptionService: RealtimeTranscriptBackend, @unchecked Sendable` `[new]`:
+  - `preferredInputSampleRate = GigaAMModelCatalog.sampleRate` (`16_000`);
+  - `providesFinalTranscript = false` (авторитетный финал всегда считается по сброшенному 16 kHz WAV-файлу).
+- Инъекция для детерминированных тестов (без сети и без 483 МБ весов):
+  - `typealias SampleTranscriber = @Sendable ([Float], GigaAMComputeMode) async throws -> String` `[new]` (дефолт — `GigaAMModelRuntime.shared.transcribeSamples(_:computeMode:)` `[new]`);
+  - `struct TimingConfiguration: Equatable, Sendable` `[new]`:
+    - `pollInterval: TimeInterval = 0.08`
+    - `minInitialSamples: Int = 6_400` (0.40 с при 16 кГц)
+    - `minStepSamples: Int = 4_800` (0.30 с при 16 кГц)
+    - `minCooldownSeconds: TimeInterval = 0.35`
+    - `maxCooldownSeconds: TimeInterval = 1.20`
+    - `silenceRMSThreshold: Float = 0.002`
+
+**Приём аудио (`appendPCM16(_ data: Data)`):**
+- Под `NSLock` проверяет, что `start()` уже вызван и `!isStopped` (вызовы до `start()`, после `cancel()` / `commitAndAwaitFinal()` и при `data.count < 2` молча игнорируются).
+- Нечётный хвостовой байт отбрасывается (`sampleCount = data.count / 2`).
+- Декодирует 16-bit signed little-endian Int16 в `Float32` `[-1.0, 1.0)` (`Float(Int16(littleEndian: ...)) / 32768.0`).
+- Под `NSLock` дописывает сэмплы в `activeWindowSamples: [Float]` и увеличивает `totalReceivedSamples += sampleCount`.
+
+**Single-flight `runLoop()` (`Task.detached(priority: .utility)`):**
+1. Запускается ровно одна фоновая задача; параллельных CoreML-вызовов не возникает никогда.
+2. **Порог шага:** пока `totalReceivedSamples < timing.minInitialSamples` или `totalReceivedSamples - lastProcessedTotalSamples < timing.minStepSamples`, цикл спит `timing.pollInterval` и проверяет состояние снова (с учётом `Task.isCancelled` / `isStopped`).
+3. **Фильтр тишины:** вычисляет RMS вновь пришедшего хвоста (сэмплов после `lastProcessedTotalSamples`) через `vDSP_rmsqv`:
+   - если `rms < timing.silenceRMSThreshold`:
+     - если после речи уже выполнен завершающий прогон (`settledAfterSpeech == true`) либо речи ещё не было — обновляет `lastProcessedTotalSamples`, CoreML **не вызывается** до появления нового голоса (`rms >= timing.silenceRMSThreshold`);
+     - если ранее была речь (`!settledAfterSpeech`) — выполняет ровно **один** завершающий прогон по текущему окну, ставит `settledAfterSpeech = true` и больше не вызывает CoreML на последующей тишине;
+   - если `rms >= timing.silenceRMSThreshold` — сбрасывает `settledAfterSpeech = false` и выполняет прогон.
+4. **Coalescing / Drop-While-Busy + адаптивный cooldown:**
+   - пока идёт медленный прогон (например, холодный прогрев ANE ~11.8 с или медленный CPU), новые чанки из `appendPCM16(_:)` просто копятся в `activeWindowSamples`, не образуя очереди задач;
+   - по окончании прогона длительностью `elapsed` цикл спит `min(max(elapsed, timing.minCooldownSeconds), timing.maxCooldownSeconds)` (кооперативно, прерываясь при отмене);
+   - если за время прогона пришли новые сэмплы (`>= minStepSamples`), выполняется не более одного догоняющего прогона по полному актуальному буферу.
+5. **Rollover окна `> 480_000` сэмплов (> 30 с):**
+   - хранит накопленные завершённые фрагменты в `LiveTranscriptAccumulator`;
+   - когда `activeWindowSamples.count > GigaAMModelCatalog.maxWindowSamples` (`480_000`), берёт точку разреза `cut = GigaAMMelExtractor.chunkRanges(for: activeWindowSamples).first!.upperBound` (silence-valley в `400_000..<480_000`, §8.2);
+   - декодирует префикс `Array(activeWindowSamples[0..<cut])`, фиксирует его в аккумуляторе (`accumulator.feedFinal(prefixText)` + `accumulator.endSegment()`);
+   - под `NSLock` удаляет первые `cut` сэмплов (`activeWindowSamples.removeFirst(cut)`), удерживая размер активного окна `<= 480_000`;
+   - если оставшийся хвост `>= GigaAMModelCatalog.winLength` (`320` сэмплов), сразу декодирует остаток, передаёт его в `accumulator.feedInterim(remainderText)` и публикует склеенный `accumulator.current()` (`"<префикс> <новый хвост>"`).
+6. **Стабилизация `onPartialUpdate` и обработка ошибок:**
+   - публикация идёт по `accumulator.current()` после trim: только непустые уникальные строки (`!combined.isEmpty && combined != lastEmittedText`);
+   - пустой вывод модели никогда не затирает уже показанное в оверлее превью;
+   - доставка строго на `DispatchQueue.main.async` с повторной проверкой `!isStopped` под замком перед вызовом `onPartialUpdate` — поздние обновления после `cancel()` исключены;
+   - `CancellationError` завершает цикл без ошибки; любая иная ошибка `sampleTranscriber` логируется статичным сообщением в `localTranscriptionLog` и тихо завершает цикл превью, не прерывая и не ломая запись.
+
+**Завершение и отмена:**
+- `commitAndAwaitFinal()` вызывает `cancel()` и немедленно возвращает `""`.
+- `cancel()` идемпотентен: под `NSLock` выставляет `isStopped = true`, очищает `activeWindowSamples`, обнуляет/отменяет задачу `runLoop` (in-flight `sampleTranscriber` получает `Task.isCancelled`), гарантирует отсутствие любых последующих `onPartialUpdate`.
 
 ---
 
@@ -1138,7 +1230,10 @@ pre-emphasis и без нормализации амплитуды.
 - [ ] Роутинг: `gemini-*-transcribe-live` → Live; батчевый Gemini в `transcriptionModel` → realtime отключён; иначе OpenAI Realtime; ошибка старта → без realtime; ошибка коммита (кроме отмены) → батч по файлу; realtime берёт `realtime_streaming_model`, отдельные transcription key/URL с фоллбеком на LLM key/URL.
 - [ ] Пустой Live-результат: пик уровня < 0.03 → `""` без запросов; иначе батч по WAV.
 - [ ] Retry-политика батча: 3 попытки; transient = emptyTranscript/timeout/pollFailed/transcriptionFailed/uploadFailed/submissionFailed/URLError/HTTP ≥ 500; 429 и прочие 4xx, invalidBaseURL, audioPreparationFailed, отмена — без ретрая.
-- [ ] `[new]` GigaAM-v4: `handlesModel` = trim + регистронезависимо `"gigaam-v4-e2e-rnnt"`; `init` не требует `baseURL`/`apiKey`; `attempts = 1`; таймаут `max(configured, 60)`; локальные ошибки non-retryable; realtime при локальной модели не стартует.
+- [ ] `[new]` GigaAM-v4: `handlesModel` = trim + регистронезависимо `"gigaam-v4-e2e-rnnt"`; `init` не требует `baseURL`/`apiKey`; `attempts = 1`; таймаут `max(configured, 60)`; локальные ошибки non-retryable; облачный WebSocket при локальной модели не стартует никогда; при `on_device_live_preview_enabled == true` + `isRuntimeSupported` + `.ready` + `!isDeleting` запускается локальное live-превью `GigaAMLiveTranscriptionService` (16 кГц, `providesFinalTranscript == false`, ADR-0013).
+- [ ] `[new]` `RealtimeTranscriptBackend`: свойства `preferredInputSampleRate` (дефолт `24_000`) и `providesFinalTranscript` (дефолт `true`); `GigaAMLiveTranscriptionService` возвращает `16_000` / `false`; `AppState.start(realtimeService:)` выставляет `setPCM16SampleRate`, `stopAndTranscribe()` отменяет превью-бэкенд без сброса `interimTranscript`, `resolveRawTranscript` для `!providesFinalTranscript` идёт сразу в WAV без 6-секундного `LiveFinishDecision`.
+- [ ] `[new]` `GigaAMModelRuntime.transcribeSamples(_:computeMode:)`: `activeTranscriptions`, отмена/перепланировка 300s idle-unload, `ensureLoaded(computeMode:)` до второго `try Task.checkCancellation()`.
+- [ ] `[new]` `GigaAMLiveTranscriptionService`: `appendPCM16` Int16 LE → Float32 `[-1.0, 1.0)` (игнор до `start()`, после `cancel()`, `< 2` B и нечётного хвоста); single-flight `runLoop()` с coalescing / drop-while-busy и адаптивным cooldown `0.35…1.20` с; фильтр тишины `vDSP_rmsqv` (`0.002`) с одним завершающим прогоном; rollover `> 480_000` через `GigaAMMelExtractor.chunkRanges` + `LiveTranscriptAccumulator`; `onPartialUpdate` на main queue без дублей/пустых перезаписей и без поздних вызовов после `cancel()`; `commitAndAwaitFinal()` → `cancel()` + `""`.
 - [ ] `[new]` Mel: 16 кГц, nFFT/win 320, hop 160, `center = false`, periodic Hann, DFT-базис `320×161` через `vDSP_mmul`, 64 HTK-фильтра `0...8000` Гц без нормировки, `ln(clamp(x, 1e-9, 1e9))`; `melFrames = min(2999, (n − 320) / 160 + 1)`, `< 320` → `""` без CoreML; `features [1, 64, 2999]` с нулевым хвостом + `length [1]` Int32.
 - [ ] `[new]` Нарезка `> 480_000`: silence valley в 25–30 с куска, окно 1600 / шаг 800, разрез по центру тихого окна; склейка через `" "`.
 - [ ] `[new]` macOS 15.0+ для CoreML8-весов (`specificationVersion = 9`): `GigaAMModelCatalog.isRuntimeSupported == false` → `GigaAMModelRuntime.transcribe` / `LiveGigaAMCoreMLBackend.init` бросают `localModelInvalid("On-device GigaAM-v4 requires macOS 15 or newer.")` до загрузки моделей и без сети; сборка остаётся под `macosx13.0`.
@@ -1151,6 +1246,11 @@ pre-emphasis и без нормализации амплитуды.
 
 | Сущность | Раздел |
 |---|---|
+| `RealtimeTranscriptBackend.preferredInputSampleRate`, `RealtimeTranscriptBackend.providesFinalTranscript` (default extension `24_000` / `true`) `[new]` | §1.1, §2, §7.2, §7.3 |
+| `Sources/GigaAMLiveTranscriptionService.swift`: `final class GigaAMLiveTranscriptionService`, `SampleTranscriber`, `TimingConfiguration` `[new]` | §1, §2, §7.2, §8.8 |
+| `GigaAMModelRuntime.transcribeSamples(_:computeMode:)` `[new]` | §8.7, §8.8 |
+| `AppSettingsDefaults.onDeviceLivePreviewEnabled = true`, `AppState.onDeviceLivePreviewEnabled` (`on_device_live_preview_enabled`) `[new]` | §7.1, §7.2 |
+| `AudioRecorder.setPCM16SampleRate(_:)` (прямой 16 кГц поток для локального превью) `[new]` | §1.1, §2, §7.2, §7.3 |
 | `AIProvider.onDevice`, `AIProvider.onDeviceBatchModel`, параметр `onDeviceLLMBackend` у `skipsLLMCleanup` `[new]` | §1.1 |
 | `enum OnDeviceLLMBackend` (`on_device_llm_backend`) `[new]` | §1.1 |
 | `GigaAMModelCatalog` (`handlesModel(_:)`, константы mel/RNN-T, `minimumTimeoutSeconds`) `[new]` | §1, §1.1, §3.2, §8 |

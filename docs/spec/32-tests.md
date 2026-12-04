@@ -1,17 +1,18 @@
 # 32 — Тесты
 
-Спека тестового слоя. Референс: `Tests/` — **23 файла**: `TestMain.swift`,
-`TestSupport.swift` и **21 сюит**: `AIProviderTests`,
+Спека тестового слоя. Референс: `Tests/` — **24 файла**: `TestMain.swift`,
+`TestSupport.swift` и **22 сюита**: `AIProviderTests`,
 `AppContextServiceTests`, `AppSettingsDefaultsTests`,
-`GeminiLiveTranscriptionTests`, `GeminiTranscriptionTests`, `GigaAMTests` `[new]`,
+`GeminiLiveTranscriptionTests`, `GeminiTranscriptionTests`,
+`GigaAMLiveTranscriptionTests` `[new]`, `GigaAMTests` `[new]`,
 `LiveAudioLevelNormalizerTests`, `LiveFinishDecisionTests`,
 `LiveTranscriptAccumulatorTests`, `LLMCooldownManagerTests`,
 `ModelConfigurationTests`, `ModelListServiceTests`, `OverlayTextFitterTests`,
 `PasteGateTests`, `PasteboardPolicyTests`, `PostProcessingFallbackTests`,
 `SemanticVersionTests`, `ShortcutCoreTests`, `SpeechHeuristicsTests`,
 `TranscriptionServiceTests`, `TranscriptTextCoreTests`.
-(Сюиты добавлялись последовательно по спекам/аудитам и ADR-0004/0009/0011/0012;
-для всех 21 актуальный порядок вызова закреплён в `TestMain.swift`.)
+(Сюиты добавлялись последовательно по спекам/аудитам и ADR-0004/0009/0011/0012/0013;
+для всех 22 актуальный порядок вызова закреплён в `TestMain.swift`.)
 
 Никакого XCTest: свой мини-раннер на `fatalError`. Первое непройденное
 ожидание роняет процесс с `file:line` — это и есть «красный» прогон.
@@ -34,7 +35,8 @@ struct OmniFlowTests {
         AppSettingsDefaultsTests.run()
         GeminiLiveTranscriptionTests.run()
         GeminiTranscriptionTests.run()
-        GigaAMTests.run()                // [new] ADR-0012, §12b
+        GigaAMTests.run()                    // [new] ADR-0012, §12b
+        GigaAMLiveTranscriptionTests.run()   // [new] ADR-0013, §12c
         LiveAudioLevelNormalizerTests.run()
         LiveFinishDecisionTests.run()
         LiveTranscriptAccumulatorTests.run()
@@ -546,13 +548,16 @@ Translate (`translateVerbatim`, spec 11 §4.7):
 
 ## 12. AppSettingsDefaultsTests (спека 00 §2.2, пиннинг дефолтов)
 
-`run()` вызывает 2 теста. AppState читает UserDefaults через константы
+`run()` вызывает 3 теста. AppState читает UserDefaults через константы
 `AppSettingsDefaults`, так что смена дефолта в проде ломает сюит.
 
 1. **testCommandModeIsDisabledByDefault** — `commandModeEnabled == false`
    (A-P1-1: свежая установка не должна превращать диктовку в Edit Mode).
 2. **testManualModifierDefaultsToOption** — `commandModeManualModifierRawValue
    == "option"` (A-P2-1: Cmd коллирует с дефолтным toggle-биндингом).
+3. **testOnDeviceLivePreviewIsEnabledByDefault** `[new]` —
+   `AppSettingsDefaults.onDeviceLivePreviewEnabled == true` (ADR-0013:
+   локальное live-превью в оверлее включено по умолчанию).
 
 ---
 
@@ -743,6 +748,64 @@ Mel front-end (`GigaAMMelExtractor`, спека 10 §8.3):
 
 ---
 
+## 12c. GigaAMLiveTranscriptionTests (спека 10 §2, §8.7–8.8, ADR-0013) `[new]`
+
+Файл `Tests/GigaAMLiveTranscriptionTests.swift` `[new]`,
+`enum GigaAMLiveTranscriptionTests` `[new]`; `run()` вызывает 8 детерминированных
+тестов **без сети и без 483 МБ весов**, используя инъекцию
+`GigaAMLiveTranscriptionService.SampleTranscriber` `[new]` и ускоренный
+`TimingConfiguration` `[new]` (малые `pollInterval` и cooldown, чтобы прогон
+занимал доли секунды, и прокачка `RunLoop.main` для проверки доставки на main queue):
+
+1. **testBackendContractsAndDefaults** `[new]` —
+   `AppSettingsDefaults.onDeviceLivePreviewEnabled == true`;
+   `GigaAMLiveTranscriptionService.preferredInputSampleRate == 16_000` и
+   `providesFinalTranscript == false`;
+   `GeminiLiveTranscriptionService` и `RealtimeTranscriptionService` наследуют
+   дефолты `RealtimeTranscriptBackend`: `preferredInputSampleRate == 24_000` и
+   `providesFinalTranscript == true`.
+2. **testAppendPCM16DecodingAndGuards** `[new]` —
+   `appendPCM16(_:)` корректно декодирует Int16 LE (`-32768 → -1.0`, `0 → 0.0`,
+   `16384 → 0.5`, `32767 → 32767 / 32768.0`, все в `[-1.0, 1.0)`);
+   пустые `Data()`, 1-байтовый чанк (`count < 2`) и нечётный хвостовой байт
+   отбрасываются безопасно; вызовы до `start()` и после `cancel()` игнорируются
+   (0 вызовов `SampleTranscriber` для отброшенных данных).
+3. **testSingleFlightCoalescingDropsIntermediateChunks** `[new]` —
+   при медленном in-flight вызове `SampleTranscriber` (управляемом через
+   синхронизацию/шлюз) серия последующих чанков не запускает параллельные прогоны
+   (`maxConcurrentCalls == 1`) и не копит очередь: после завершения медленного
+   прогона выполняется **не более одного** догоняющего прогона по полному
+   актуальному буферу.
+4. **testSilenceFilterRunsOnceAfterSpeechThenSkips** `[new]` —
+   после речевых чанков (`rms >= silenceRMSThreshold`) серия тихих чанков
+   (`rms < silenceRMSThreshold`) вызывает ровно **один** завершающий прогон
+   (`settledAfterSpeech = true`), затем дальнейшие тихие чанки дают **0** новых
+   вызовов `SampleTranscriber` до прихода нового громкого чанка
+   (`rms >= silenceRMSThreshold`), который снова пробуждает декодирование.
+5. **testPartialUpdatesStabilizedOnMainQueue** `[new]` —
+   `onPartialUpdate` всегда доставляется на `Thread.isMainThread == true`;
+   повторный идентичный текст подавляется (без дубликатов); пустая/пробельная
+   строка от `SampleTranscriber` не затирает уже опубликованное непустое превью.
+6. **testWindowRolloverOver30Seconds** `[new]` —
+   при накоплении `> 480_000` сэмплов (> 30 с) с тихим провалом (silence valley)
+   в `400_000..<480_000` сервис разрезает буфер через
+   `GigaAMMelExtractor.chunkRanges`, фиксирует префикс в `LiveTranscriptAccumulator`,
+   укорачивает активное окно до `<= 480_000` сэмплов (следующие вызовы
+   `SampleTranscriber` получают `samples.count <= 480_000`), сразу декодирует
+   хвост (`>= 320`) и публикует склеенный текст `"<префикс> <новый хвост>"`.
+7. **testCooperativeCancellationAndCommitReturnsEmpty** `[new]` —
+   `cancel()` и `commitAndAwaitFinal()` (возвращает `""`) мгновенно прерывают
+   in-flight `SampleTranscriber` (внутри замыкания наблюдается `Task.isCancelled == true`),
+   идемпотентны при повторных вызовах и гарантируют **0** поздних `onPartialUpdate`
+   после `cancel()`.
+8. **testRuntimeTranscribeSamplesMissingModel** `[new]` —
+   `GigaAMModelRuntime(modelDirectory: <пустой temp-каталог>).transcribeSamples(samples, computeMode: .cpuExact)`
+   на поддерживаемой ОС (macOS 15+) бросает `TranscriptionError.localModelNotInstalled`
+   без падения (на macOS < 15 — `TranscriptionError.localModelInvalid` с
+   `GigaAMModelCatalog.unsupportedRuntimeMessage`).
+
+---
+
 ## 13. Матрица «сьют → продакшн-файл»
 
 | Сьют | Тестирует (продакшн) | Спека |
@@ -768,12 +831,13 @@ Mel front-end (`GigaAMMelExtractor`, спека 10 §8.3):
 | `SpeechHeuristicsTests` | `Sources/SpeechHeuristics.swift` | 10 §7.3, ADR-0004 |
 | `AIProviderTests` | `Sources/AIProvider.swift` (миграция/подстройка моделей/скип cleanup) | 30 §6.3 |
 | `GigaAMTests` `[new]` | `Sources/GigaAMModelCatalog.swift`, `GigaAMMelExtractor.swift`, `GigaAMTokenizer.swift`, `GigaAMTranscriber.swift`, `GigaAMModelManager.swift` `[new]` (+ `AIProvider.swift`, `TranscriptionService.swift`, `ModelConfiguration.swift`: маршрутизация `onDevice`) | 10 §8, 22 §4a, ADR-0012 |
+| `GigaAMLiveTranscriptionTests` `[new]` | `Sources/GigaAMLiveTranscriptionService.swift` `[new]`, `Sources/RealtimeTranscriptBackend.swift`, `Sources/GigaAMTranscriber.swift` (`transcribeSamples`), `Sources/AppSettingsDefaults.swift` | 10 §2, §8.7–8.8, ADR-0013 |
 
 ---
 
 ## Чек-лист реализации тестов
 
-- [ ] TestMain `@main` вызывает 21 сьют в фиксированном порядке (`OverlayTextFitterTests` — первым, `GigaAMTests` `[new]` — сразу после `GeminiTranscriptionTests`), печатает `OmniFlowTests passed`
+- [ ] TestMain `@main` вызывает 22 сьюта в фиксированном порядке (`OverlayTextFitterTests` — первым, `GigaAMTests` `[new]` и `GigaAMLiveTranscriptionTests` `[new]` — сразу после `GeminiTranscriptionTests`), печатает `OmniFlowTests passed`
 - [ ] TestSupport: expect / expectEqual / expectApproximatelyEqual (accuracy 1e-6) на fatalError c #filePath/#line
 - [ ] Каждый сьют — enum со static run() и приватными test-функциями
 - [ ] SemanticVersion: 4 теста §2, включая каноническую цепочку prerelease
@@ -787,10 +851,11 @@ Mel front-end (`GigaAMMelExtractor`, спека 10 §8.3):
 - [ ] TranscriptionService: пустой ключ → `.invalidKey` без сети; статусы 200/401/403 → valid/invalidKey/invalidKey; 429/5xx → `.unavailable` c friendly-текстом; unreachableMessage различает таймаут
 - [ ] LiveAudioLevelNormalizer: 13 констант, гейты (0/0.06), bump 0.12, атака 0.45 против релиза 0.12, ceiling-адаптация, reset (§10)
 - [ ] PostProcessingFallback: cleanup 429/empty/suspected → fallback/raw, 500 не ретраится, circuit breaker без запросов; command — без guard и без флага skippedCooldown; translate — ретрай без записи кулдаунов (§11)
-- [ ] AppSettingsDefaults: command mode `false`, manual modifier `option` (§12)
+- [ ] AppSettingsDefaults: command mode `false`, manual modifier `option`, `onDeviceLivePreviewEnabled == true` `[new]` (§12)
 - [ ] PasteboardPolicy: 4 теста §12a — маркеры Universal Clipboard, пропуск snapshot для remote и при отключённом preserveClipboard, фильтрация lazy file promises, 4 transient-маркера (§12a)
 - [ ] AIProvider: миграция по модели, batch/live-подстройка при смене провайдера, skipsLLMCleanup по режиму smart/verbatim (§8d)
 - [ ] `[new]` GigaAM: 18 тестов §12b — mel (`32_000 → 199`, `480_000 → 2999`, `< 320 → 0`, `[1, 64, 2999]`, Hann, 64 HTK, `ln(clamp)`), silence-valley chunking, токенайзер, жадный RNN-T на моке (blank / multi-symbol / кап 10 / strides), манифест 11 файлов `483_142_745` B, SHA-256 с отказом на 1 байте до компиляции, маршрутизация `onDevice` / `OnDeviceLLMBackend`, `TranscriptionService` без ключа и URL, `attempts == 1`, non-retryable локальные ошибки, защита от подмены на «No internet», `isRuntimeSupported(osMajorVersion:)` (`13/14 → false`, `15/26 → true`), `effectiveLLMProvider` и пустые LLM-URL/ключ при `onDevice + none`, загрузка синтетических PCM16 WAV через `GigaAMMelExtractor.loadSamples(from:)` без ошибки EOF (`testLoadSamples16kMonoPCM16WAV`: 16 kHz mono `24_000` / `70_000` кадров; `testLoadSamplesResamples48kStereoPCM16WAV`: 48 kHz stereo `48_000` / `72_000` кадров → 16 kHz mono)
+- [ ] `[new]` GigaAMLiveTranscriptionTests: 8 тестов §12c — контракты `RealtimeTranscriptBackend` (`16_000`/`false` vs `24_000`/`true`) и `AppSettingsDefaults.onDeviceLivePreviewEnabled == true`; `appendPCM16` (Int16 LE → Float32 `[-1, 1)`, пустые/нечётный байт/до start/после cancel); single-flight coalescing / drop-while-busy; фильтр тишины (ровно 1 завершающий прогон после речи → 0 на тишине → пробуждение на голосе); стабилизация `onPartialUpdate` на main queue (без дублей и пустой перезаписи); rollover `> 480_000` через silence-valley + `LiveTranscriptAccumulator`; кооперативная отмена `cancel()` / `commitAndAwaitFinal() == ""` без поздних `onPartialUpdate`; `GigaAMModelRuntime.transcribeSamples(_:computeMode:)` (`localModelNotInstalled` на пустом каталоге)
 - [ ] Тесты без сети и без AppKit-зависимостей; компоновка только с TEST_PRODUCTION_SOURCES (спека 33)
 
 ---
@@ -799,6 +864,9 @@ Mel front-end (`GigaAMMelExtractor`, спека 10 §8.3):
 
 | Сущность | Раздел |
 |---|---|
+| `Tests/GigaAMLiveTranscriptionTests.swift`, `enum GigaAMLiveTranscriptionTests` (8 тестов), вызов `GigaAMLiveTranscriptionTests.run()` в `TestMain` `[new]` | §1.1, §12c, §13 |
+| `AppSettingsDefaultsTests.testOnDeviceLivePreviewIsEnabledByDefault` (`AppSettingsDefaults.onDeviceLivePreviewEnabled == true`) `[new]` | §12 |
+| проверяемые продакшн-сущности ADR-0013: `GigaAMLiveTranscriptionService`, `SampleTranscriber`, `TimingConfiguration`, `RealtimeTranscriptBackend.preferredInputSampleRate` / `providesFinalTranscript`, `GigaAMModelRuntime.transcribeSamples(_:computeMode:)`, `AppSettingsDefaults.onDeviceLivePreviewEnabled` `[new]` | §12, §12c, §13 |
 | `Tests/GigaAMTests.swift`, `enum GigaAMTests` (18 тестов, включая `testLoadSamples16kMonoPCM16WAV` и `testLoadSamplesResamples48kStereoPCM16WAV`), вызов `GigaAMTests.run()` в `TestMain` `[new]` | §1.1, §12b |
 | тесты 15 `testRuntimeSupportRequiresMacOS15` и 16 `testOnDeviceNoneIsolatesLLMCredentials` `[new]` | §12b |
 | тестовый двойник `MockGigaAMBackend: GigaAMCoreMLBackend` (private в `GigaAMTests.swift`) `[new]` | §12b |

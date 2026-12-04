@@ -11,7 +11,7 @@ flowchart TD
     G -- речь есть --> P{ai_provider<br/>ADR-0006}
     P -- gemini --> LIVE{Live включён?}
     P -- openai-compatible --> RT[OpenAI Realtime / батч<br/>спека 10 §3, §5]
-    P -- "onDevice [new]" --> LOC["GigaAM-v4 CoreML локально<br/>без WebSocket, 1 попытка<br/>ADR-0012, спека 10 §8"]
+    P -- "onDevice [new]" --> LOC["GigaAM-v4 CoreML локально<br/>live-превью 16 кГц (ADR-0013) + финал из WAV<br/>без WebSocket, 1 попытка<br/>ADR-0012, спека 10 §8"]
     LOC --> OB{"OnDeviceLLMBackend [new]"}
     OB -- none --> OUTL["Вставка как есть<br/>.builtInProviderCleanup<br/>без контекста/Edit/перевода"]
     OB -- "gemini / openAICompatible" --> M
@@ -58,9 +58,11 @@ flowchart TD
 | Что делают Edit Mode / Output Language / Context без LLM-бэкенда? `[new]` | 0012 / 0009 | Edit Mode — сразу ошибка без сети и без вставки; перевод пропускается (фолбэк на исходник); контекст не снимается |
 | Ставить ли веса без проверки целостности? `[new]` | 0012 | Нет — размер + SHA-256 всех 11 файлов (`483_142_745` B) до `MLModel.compileModel(at:)` |
 | CPU или Neural Engine? `[new]` | 0012 | Дефолт `GigaAMComputeMode.cpuExact` `[new]`; `.neuralEngine` — только энкодер, голова RNN-T всегда на CPU |
+| Показывать ли локальное live-превью во время диктовки на GigaAM-v4? `[new]` | 0013 | Да (дефолт `on_device_live_preview_enabled = true` `[new]`) — `GigaAMLiveTranscriptionService` `[new]` (16 кГц PCM16, single-flight, без сети); финал всегда по WAV (`providesFinalTranscript == false` `[new]`) |
 
 ## Новые сущности / New Entities
 
 - `AIProvider.onDevice` `[new]` — ветка `onDevice` диаграммы (ADR-0012).
 - `enum OnDeviceLLMBackend` `[new]` — узел выбора LLM-бэкенда.
 - `enum GigaAMComputeMode` `[new]` — профиль CPU / Neural Engine.
+- `GigaAMLiveTranscriptionService` `[new]` — локальное live-превью 16 кГц во время записи (`on_device_live_preview_enabled` `[new]`, `providesFinalTranscript == false` `[new]`, ADR-0013).
