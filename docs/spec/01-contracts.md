@@ -317,7 +317,8 @@ final class AppState: ObservableObject, @unchecked Sendable {
                                      // = AIProvider.resolveLLMBaseURL(provider:
                                      //   aiProvider.effectiveLLMProvider(onDeviceLLMBackend:), …) [new];
                                      // .onDevice + .none → ""
-    private var resolvedLLMAPIKey: String { get }
+    var resolvedLLMAPIKey: String { get }   // [new] без private: читает тест System Prompt
+                                     // (ProcessingTab.runTest(), спека 30 §6.5) вместо сырого apiKey
                                      // = AIProvider.resolveLLMAPIKey(provider:
                                      //   aiProvider.effectiveLLMProvider(onDeviceLLMBackend:), …) [new];
                                      // .onDevice + .none → "" даже при сохранённом groq_api_key
@@ -823,6 +824,10 @@ actor GigaAMModelRuntime {                   // [new]
                                      // до загрузки; таймер простоя отменяется в НАЧАЛЕ вызова
                                      // и перепланируется в defer (спека 10 §8.7)
     func unload()
+    private var idleTimerGeneration: UInt64  // [new] инкремент на входе в transcribe (прошлый sleep-таймер
+                                     // устаревает и отменяется); таймер выгружает только при совпадении
+    private var activeTranscriptions: Int    // [new] += 1 на входе в transcribe, -= 1 в defer;
+                                     // новый 300-секундный таймер в defer только при == 0 (спека 10 §8.7)
 }
 
 // Sources/GigaAMModelManager.swift [new] — import Foundation, Combine, CoreML, CryptoKit
@@ -844,10 +849,12 @@ final class GigaAMModelManager: ObservableObject {   // [new]
                                      // .failed(unsupportedRuntimeMessage) без сетевого запроса;
                                      // новое downloadGeneration; игнор во время deleteModel (спека 22 §4a)
     func cancelDownload()            // [new] инкремент downloadGeneration
-    func deleteModel()               // [new] сериализован с startDownload (спека 22 §4a)
+    func deleteModel()               // [new] первой строкой guard !isDeleting else { return } (двойное
+                                     // нажатие Delete); сериализован с startDownload (спека 22 §4a.5)
     private var downloadGeneration: UInt64   // [new] финальное состояние и очистка задач
                                      // пишутся только при совпадении поколения
-    private var isDeleting: Bool     // [new] true на время deleteModel(); startDownload() в этот момент не стартует
+    @Published private(set) var isDeleting: Bool   // [new] true на время deleteModel(); startDownload()
+                                     // в этот момент не стартует; UI отключает Download/Delete
     static func verifyArtifact(_ artifact: GigaAMArtifactFile, at fileURL: URL) throws
                                      // размер + SHA-256; расхождение → localModelInvalid
     static func installVerifiedArtifacts(stagingDirectory: URL, modelDirectory: URL,
@@ -1654,7 +1661,10 @@ final class RecordingOverlayManager {
 | `static let AIProvider.defaultLLMBaseURL`, `static func AIProvider.resolveLLMBaseURL(provider: AIProvider?, apiBaseURL:)`, `static func AIProvider.resolveLLMAPIKey(provider: AIProvider?, apiBaseURL:apiKey:transcriptionAPIKey:)` (`nil`/`.onDevice` → `""`) `[new]` | `Sources/AIProvider.swift` | §2.1 |
 | `AppState.hasLLMBackend`; параметр `provider: AIProvider?` у `AppState.resolveLLMBaseURL` / `resolveLLMAPIKey` (делегация в `AIProvider`) `[new]` | `Sources/AppState.swift` | §2.2 |
 | `GigaAMModelCatalog.minimumMacOSMajorVersion`, `isRuntimeSupported(osMajorVersion:)`, `isRuntimeSupported`, `unsupportedRuntimeMessage`, `unsupportedRuntimeHint` `[new]` | `Sources/GigaAMModelCatalog.swift` | §4.8 |
-| `GigaAMModelManager.downloadGeneration`, `GigaAMModelManager.isDeleting` (private) `[new]` | `Sources/GigaAMModelManager.swift` | §4.8 |
+| `GigaAMModelManager.downloadGeneration` (private), `@Published private(set) var GigaAMModelManager.isDeleting: Bool` (`guard !isDeleting else { return }` в начале `deleteModel()`) `[new]` | `Sources/GigaAMModelManager.swift` | §4.8 |
+| `GigaAMModelRuntime`: `private var idleTimerGeneration: UInt64`, `private var activeTranscriptions: Int` `[new]` | `Sources/GigaAMTranscriber.swift` | §4.8 |
+| `ProviderCard(isEnabled:disabledHint:)` `[new]` | `Sources/UITheme.swift` | §9 |
+| `AppState.resolvedLLMAPIKey` без `private` (тест System Prompt в `ProcessingTab`) `[new]` | `Sources/AppState.swift` | §2.2 |
 | `enum OnDeviceLLMBackend` (+ `storageKey`, `title`, `llmProvider`) `[new]` | `Sources/AIProvider.swift` | §2.1 |
 | `AppState.onDeviceLLMBackend`, `AppState.gigaAMComputeMode`, `AppState.gigaAMModelManager`, параметр `hasLLMBackend` у `sessionNeedsLLMContext` `[new]` | `Sources/AppState.swift` | §2.2 |
 | `TranscriptionError.localModelNotInstalled` / `.localModelInvalid(String)` / `.localInferenceFailed(String)`, `TranscriptionError.isLocalModelError` `[new]` | `Sources/TranscriptionService.swift` | §4.1 |

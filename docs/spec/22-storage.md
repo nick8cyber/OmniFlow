@@ -381,8 +381,12 @@ Dev-сборка получает собственную копию за счё�
   задачи. Сценарий «`Cancel` → сразу `Download`»: запоздавший финал
   отменённой задачи не пишет `.notInstalled` / `.failed` поверх новой загрузки
   и не обнуляет ссылку на новую задачу.
+- **Флаг удаления** `@Published private(set) var isDeleting: Bool` `[new]` (публикуется
+  на main queue): UI (Setup и `GigaAMModelCardContent`) отключает кнопки `Download`
+  и `Delete`, пока `isDeleting == true`.
 - **Сериализация `deleteModel()` и `startDownload()`** `[new]`: `deleteModel()` на main
-  queue ставит `isDeleting = true`, отменяет текущую загрузку
+  queue первой строкой выполняет `guard !isDeleting else { return }` (защита от
+  двойного нажатия `Delete`), затем ставит `isDeleting = true`, отменяет текущую загрузку
   (`downloadGeneration += 1`), затем во внутренней `Task { @MainActor in … }` (сам
   метод остаётся синхронным) дожидается `await GigaAMModelRuntime.shared.unload()`,
   затем удаляет каталог и только после этого ставит `state = .notInstalled`
@@ -404,7 +408,7 @@ Dev-сборка получает собственную копию за счё�
 - [ ] `is-recording`: путь `<AppSupport>/<AppName>/is-recording`, содержимое — Unix timestamp старта, запись/снятие на serial-очереди, ошибки глушатся.
 - [ ] `[new]` GigaAM-v4: каталог `<Application Support>/<AppName>/Models/gigaam-v4-e2e-rnnt/`; 11 файлов §4a.2 (`483_142_745` B) в `.staging-<uuid>`; размер + SHA-256 всех файлов строго до `MLModel.compileModel(at:)`; `Compiled/*.mlmodelc` + `tokens.json` + `model_info.json` + `install_receipt.json`; staging и исходные `.mlpackage` удаляются; `deleteModel()` выгружает runtime и стирает каталог.
 - [ ] `[new]` `startDownload()` на macOS < 15 (`GigaAMModelCatalog.isRuntimeSupported == false`) → сразу `.failed("On-device GigaAM-v4 requires macOS 15 or newer.")` без сети и компиляции.
-- [ ] `[new]` `downloadGeneration`: финальное состояние и очистка задачи — только при совпадении поколения; `deleteModel()` и `startDownload()` сериализованы через `isDeleting` (§4a.5).
+- [ ] `[new]` `downloadGeneration`: финальное состояние и очистка задачи — только при совпадении поколения; `deleteModel()` и `startDownload()` сериализованы через `@Published private(set) var isDeleting` (`guard !isDeleting else { return }` в начале `deleteModel()`; кнопки `Download`/`Delete` неактивны во время удаления, §4a.5).
 
 ---
 
@@ -418,6 +422,6 @@ Dev-сборка получает собственную копию за счё�
 | `GigaAMTokenizer(contentsOf:)` `[new]` | §4a.3 |
 | `GigaAMModelRuntime.shared.unload()` `[new]` | §4a.4 |
 | `GigaAMModelCatalog.isRuntimeSupported`, `GigaAMModelCatalog.unsupportedRuntimeMessage` (проверка macOS 15.0+ в `startDownload()`) `[new]` | §4a.3 |
-| `GigaAMModelManager.downloadGeneration`, `GigaAMModelManager.isDeleting` (private) `[new]` | §4a.3, §4a.4, §4a.5 |
+| `GigaAMModelManager.downloadGeneration` (private), `@Published private(set) var GigaAMModelManager.isDeleting: Bool` `[new]` | §4a.3, §4a.4, §4a.5 |
 | `TranscriptionError.localModelInvalid(String)` `[new]` | §4a.3 |
 | Файлы `install_receipt.json`, `.staging-<uuid>`, `Compiled/*.mlmodelc` `[new]` | §4a.1 |

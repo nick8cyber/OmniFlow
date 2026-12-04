@@ -928,6 +928,15 @@ async -> (finalTranscript: String, outcome: TranscriptProcessingOutcome, prompt:
 `aiProvider.effectiveLLMProvider(onDeviceLLMBackend:)` `[new]`: при `.onDevice` + `.none`
 (`effectiveLLMProvider == nil`) оба равны `""` — даже если в хранилище остались
 `groq_api_key` / `transcription_api_key` / `api_base_url` (§4.14, «LLM endpoint/ключ»).
+`[new]` То же правило для теста System Prompt во вкладке Processing
+(`Sources/Settings/ProcessingTab.swift:267-269`, `runTest()`): первой строкой
+`guard appState.hasLLMBackend else { return }` (кнопка «Test System Prompt» при
+`!appState.hasLLMBackend` отключена), а `PostProcessingService` собирается с
+`apiKey: appState.resolvedLLMAPIKey` и `baseURL: appState.resolvedLLMBaseURL` — не с сырым
+`appState.apiKey`. Для этого `AppState.resolvedLLMAPIKey` открывается на чтение
+(`var resolvedLLMAPIKey: String { get }` без `private` `[new]`, спека 01 §2.2).
+Иначе в гибридном режиме `.onDevice` + `.gemini` при пустом `api_base_url` тест
+отправил бы сохранённый Groq-ключ (`groq_api_key`) на сервер Google.
 
 1. Пустой trimmed raw → `("", .skippedEmptyRawTranscript, "")`.
 2. `intent = .command` → `postProcessingService.commandTransform(...)`; успех →
@@ -1359,6 +1368,7 @@ Paste Again внутри окна восстановления совпадал�
 | `AIProvider.hasLLMBackend(onDeviceLLMBackend:)`, обязательный параметр `onDeviceLLMBackend` (без дефолта) у `skipsLLMCleanup` `[new]` | §1.8, §4.3, §4.14 |
 | `AIProvider.effectiveLLMProvider(onDeviceLLMBackend:) -> AIProvider?`, `AIProvider.resolveLLMBaseURL(provider: AIProvider?, …)` / `AIProvider.resolveLLMAPIKey(provider: AIProvider?, …)` (`nil` → `""`) `[new]` | §4.3, §4.14 |
 | `AppState.hasLLMBackend`, guard `hasLLMBackend` в Context `Test` (`ProcessingTab`) `[new]` | §4.14 |
+| тест System Prompt (`ProcessingTab.runTest()`): guard `appState.hasLLMBackend` + `appState.resolvedLLMAPIKey` вместо `appState.apiKey`; `AppState.resolvedLLMAPIKey` без `private` `[new]` | §4.14 |
 | `GigaAMModelCatalog.isRuntimeSupported` (macOS 15.0+ для CoreML8-весов) `[new]` | §4.14 |
 | `enum OnDeviceLLMBackend` + `llmProvider`, ключ `on_device_llm_backend` `[new]` | §1.8, §2.2, §2.3, §4.14 |
 | `enum GigaAMComputeMode`, ключ `gigaam_compute_mode` `[new]` | §2.2, §2.3, §4.14 |

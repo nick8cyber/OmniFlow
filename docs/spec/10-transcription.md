@@ -1076,6 +1076,16 @@ pre-emphasis и без нормализации амплитуды.
   тоже отменяет старый таймер в начале и планирует новый в конце. Срабатывание
   таймера выгружает модели, только если его поколение совпадает с текущим
   и активного `transcribe` нет.
+- **Поля таймера в `actor GigaAMModelRuntime`** `[new]`:
+  `private var idleTimerGeneration: UInt64` `[new]` и
+  `private var activeTranscriptions: Int` `[new]`. Инвариант: при входе в
+  `transcribe(fileURL:computeMode:)` выполняются `activeTranscriptions += 1` и
+  `idleTimerGeneration += 1` (прошлый sleep-таймер становится устаревшим и
+  отменяется); в `defer` — `activeTranscriptions -= 1`, и новый 300-секундный
+  таймер выгрузки запускается **только при `activeTranscriptions == 0`** (с
+  захватом текущего `idleTimerGeneration`). Сработавший таймер вызывает `unload()`
+  лишь при совпадении захваченного поколения с `idleTimerGeneration` и
+  `activeTranscriptions == 0`.
 - **Проверка ОС до загрузки моделей** `[new]`: `GigaAMModelRuntime.transcribe(fileURL:computeMode:)`
   и `prewarmIfNeeded(computeMode:)` первым делом проверяют
   `GigaAMModelCatalog.isRuntimeSupported` `[new]`; при `false` `transcribe`
@@ -1132,7 +1142,7 @@ pre-emphasis и без нормализации амплитуды.
 - [ ] `[new]` Mel: 16 кГц, nFFT/win 320, hop 160, `center = false`, periodic Hann, DFT-базис `320×161` через `vDSP_mmul`, 64 HTK-фильтра `0...8000` Гц без нормировки, `ln(clamp(x, 1e-9, 1e9))`; `melFrames = min(2999, (n − 320) / 160 + 1)`, `< 320` → `""` без CoreML; `features [1, 64, 2999]` с нулевым хвостом + `length [1]` Int32.
 - [ ] `[new]` Нарезка `> 480_000`: silence valley в 25–30 с куска, окно 1600 / шаг 800, разрез по центру тихого окна; склейка через `" "`.
 - [ ] `[new]` macOS 15.0+ для CoreML8-весов (`specificationVersion = 9`): `GigaAMModelCatalog.isRuntimeSupported == false` → `GigaAMModelRuntime.transcribe` / `LiveGigaAMCoreMLBackend.init` бросают `localModelInvalid("On-device GigaAM-v4 requires macOS 15 or newer.")` до загрузки моделей и без сети; сборка остаётся под `macosx13.0`.
-- [ ] `[new]` `GigaAMModelRuntime`: таймер авто-выгрузки 300 c отменяется в начале `transcribe` (и `prewarmIfNeeded`) и перепланируется после завершения; устаревший таймер (другое поколение) не выгружает модели.
+- [ ] `[new]` `GigaAMModelRuntime`: таймер авто-выгрузки 300 c отменяется в начале `transcribe` (и `prewarmIfNeeded`) и перепланируется после завершения; устаревший таймер (другое поколение) не выгружает модели; поля `idleTimerGeneration: UInt64` / `activeTranscriptions: Int`, новый таймер в `defer` только при `activeTranscriptions == 0`.
 - [ ] `[new]` RNN-T: `validFrames` по формуле §8.5; стартовый `DecoderStep(1024, zeros)`; blank → следующий `t` без `DecoderStep`; ≤ 10 символов на шаг; `Task.checkCancellation()` на каждом `t`; все `MLMultiArray` по `strides`; токенайзер 1024 / skip `<unk>` / `▁ → " "`.
 
 ---
@@ -1146,6 +1156,7 @@ pre-emphasis и без нормализации амплитуды.
 | `GigaAMModelCatalog` (`handlesModel(_:)`, константы mel/RNN-T, `minimumTimeoutSeconds`) `[new]` | §1, §1.1, §3.2, §8 |
 | `GigaAMModelCatalog.minimumMacOSMajorVersion = 15`, `isRuntimeSupported(osMajorVersion:)`, `isRuntimeSupported` `[new]` | §8.4, §8.7 |
 | Отмена таймера авто-выгрузки в начале `GigaAMModelRuntime.transcribe(fileURL:computeMode:)` (поколение таймера) `[new]` | §8.7 |
+| `GigaAMModelRuntime`: `private var idleTimerGeneration: UInt64`, `private var activeTranscriptions: Int` `[new]` | §8.7 |
 | `GigaAMComputeMode` (`gigaam_compute_mode`) `[new]` | §3.1, §8.4 |
 | `GigaAMMelExtractor` (`loadSamples(from:)`, `chunkRanges(for:)`, `logMelSpectrogram(_:)`, `features(for:)`), `GigaAMMelFeatures` `[new]` | §8.1–8.3 |
 | `GigaAMCoreMLBackend`, `LiveGigaAMCoreMLBackend`, `GigaAMTranscriber` (`greedyDecode`, `validEncodedFrames`), `GigaAMModelRuntime` (`shared`, `transcribe(fileURL:computeMode:)`, `prewarmIfNeeded(computeMode:)`, `unload()`) `[new]` | §3.4, §8.4–8.7 |

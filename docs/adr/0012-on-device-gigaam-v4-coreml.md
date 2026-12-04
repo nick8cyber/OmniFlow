@@ -164,7 +164,10 @@
 | `AIProvider.effectiveLLMProvider(onDeviceLLMBackend:)`, `AIProvider.defaultLLMBaseURL`, `AIProvider.resolveLLMBaseURL(provider: AIProvider?, apiBaseURL:)`, `AIProvider.resolveLLMAPIKey(provider: AIProvider?, apiBaseURL:apiKey:transcriptionAPIKey:)` | `Sources/AIProvider.swift` | `[new]` |
 | `GigaAMModelCatalog.minimumMacOSMajorVersion`, `isRuntimeSupported(osMajorVersion:)`, `isRuntimeSupported`, `unsupportedRuntimeMessage`, `unsupportedRuntimeHint` | `Sources/GigaAMModelCatalog.swift` `[new]` | `[new]` |
 | `AppState.hasLLMBackend` | `Sources/AppState.swift` | `[new]` |
-| `GigaAMModelManager.downloadGeneration`, `GigaAMModelManager.isDeleting` (private) | `Sources/GigaAMModelManager.swift` `[new]` | `[new]` |
+| `GigaAMModelManager.downloadGeneration` (private), `@Published private(set) var GigaAMModelManager.isDeleting: Bool` | `Sources/GigaAMModelManager.swift` `[new]` | `[new]` |
+| `GigaAMModelRuntime`: `private var idleTimerGeneration: UInt64`, `private var activeTranscriptions: Int` | `Sources/GigaAMTranscriber.swift` `[new]` | `[new]` |
+| `ProviderCard(isEnabled:disabledHint:)` | `Sources/UITheme.swift` | `[new]` |
+| `AppState.resolvedLLMAPIKey` без `private` (тест System Prompt в `ProcessingTab`) | `Sources/AppState.swift` | `[new]` |
 | `enum OnDeviceLLMBackend` (`on_device_llm_backend`) | `Sources/AIProvider.swift` | `[new]` |
 | `enum GigaAMModelCatalog`, `struct GigaAMArtifactFile`, `enum GigaAMComputeMode` (`gigaam_compute_mode`) | `Sources/GigaAMModelCatalog.swift` `[new]` | `[new]` |
 | `enum GigaAMMelExtractor`, `struct GigaAMMelFeatures` | `Sources/GigaAMMelExtractor.swift` `[new]` | `[new]` |
