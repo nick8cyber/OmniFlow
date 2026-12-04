@@ -23,6 +23,8 @@ enum GigaAMTests {
         testLocalTranscriptionServiceContract()
         testRuntimeSupportRequiresMacOS15()
         testOnDeviceNoneIsolatesLLMCredentials()
+        testLoadSamples16kMonoPCM16WAV()
+        testLoadSamplesResamples48kStereoPCM16WAV()
     }
 
     // MARK: - 1. Mel frame count
@@ -818,7 +820,146 @@ enum GigaAMTests {
                     syntheticMainKey)
     }
 
+    // MARK: - 17. loadSamples(from:) 16 kHz mono PCM16 WAV (fast path EOF regression)
+
+    private static func testLoadSamples16kMonoPCM16WAV() {
+        let fm = FileManager.default
+        let rootDir = fm.temporaryDirectory.appendingPathComponent("omniflow-gigaam-wav-mono-\(UUID().uuidString)",
+                                                                 isDirectory: true)
+        try! fm.createDirectory(at: rootDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: rootDir) }
+
+        // Shorter than one 65_536-frame chunk.
+        let shortURL = rootDir.appendingPathComponent("short_16k_mono.wav")
+        try! writeSyntheticPCM16WAV(to: shortURL, sampleRate: 16_000, channels: 1, frameCount: 24_000)
+        let shortSamples: [Float]
+        do {
+            shortSamples = try GigaAMMelExtractor.loadSamples(from: shortURL)
+        } catch {
+            fatalError("loadSamples(from:) unexpectedly threw for 24_000-frame 16 kHz mono WAV: \(error)")
+        }
+        expectEqual(shortSamples.count, 24_000, "short 16 kHz mono WAV must return exact sample count")
+        var shortPeak: Float = 0
+        for sample in shortSamples {
+            expect(sample.isFinite && sample >= -1.0 && sample <= 1.0,
+                   "short mono sample must be finite in [-1, 1], got \(sample)")
+            shortPeak = max(shortPeak, abs(sample))
+        }
+        expect(shortPeak > 0.4, "short mono WAV must preserve synthetic sine amplitude")
+
+        // Longer than one 65_536-frame chunk.
+        let longURL = rootDir.appendingPathComponent("long_16k_mono.wav")
+        try! writeSyntheticPCM16WAV(to: longURL, sampleRate: 16_000, channels: 1, frameCount: 70_000)
+        let longSamples: [Float]
+        do {
+            longSamples = try GigaAMMelExtractor.loadSamples(from: longURL)
+        } catch {
+            fatalError("loadSamples(from:) unexpectedly threw for 70_000-frame 16 kHz mono WAV: \(error)")
+        }
+        expectEqual(longSamples.count, 70_000, "multi-chunk 16 kHz mono WAV must return exact sample count")
+        var longPeak: Float = 0
+        for sample in longSamples {
+            expect(sample.isFinite && sample >= -1.0 && sample <= 1.0,
+                   "long mono sample must be finite in [-1, 1], got \(sample)")
+            longPeak = max(longPeak, abs(sample))
+        }
+        expect(longPeak > 0.4, "multi-chunk mono WAV must preserve synthetic sine amplitude")
+    }
+
+    // MARK: - 18. loadSamples(from:) 48 kHz stereo PCM16 WAV (AVAudioConverter EOF regression)
+
+    private static func testLoadSamplesResamples48kStereoPCM16WAV() {
+        let fm = FileManager.default
+        let rootDir = fm.temporaryDirectory.appendingPathComponent("omniflow-gigaam-wav-stereo-\(UUID().uuidString)",
+                                                                 isDirectory: true)
+        try! fm.createDirectory(at: rootDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: rootDir) }
+
+        // Single input chunk (48_000 frames @ 48 kHz = 1.0 s -> ~16_000 samples @ 16 kHz).
+        let stereoURL = rootDir.appendingPathComponent("48k_stereo_1s.wav")
+        try! writeSyntheticPCM16WAV(to: stereoURL, sampleRate: 48_000, channels: 2, frameCount: 48_000)
+        let samples: [Float]
+        do {
+            samples = try GigaAMMelExtractor.loadSamples(from: stereoURL)
+        } catch {
+            fatalError("loadSamples(from:) unexpectedly threw for 48 kHz stereo WAV: \(error)")
+        }
+        expect(abs(samples.count - 16_000) <= 512,
+               "48 kHz 1 s stereo WAV must resample to ~16_000 samples, got \(samples.count)")
+        var peak: Float = 0
+        for sample in samples {
+            expect(sample.isFinite, "resampled sample must be finite, got \(sample)")
+            peak = max(peak, abs(sample))
+        }
+        expect(peak > 0.2, "resampled 48 kHz stereo WAV must preserve synthetic sine signal")
+
+        // Multi-chunk input (72_000 frames > 65_536 @ 48 kHz = 1.5 s -> ~24_000 samples @ 16 kHz).
+        let longStereoURL = rootDir.appendingPathComponent("48k_stereo_1_5s.wav")
+        try! writeSyntheticPCM16WAV(to: longStereoURL, sampleRate: 48_000, channels: 2, frameCount: 72_000)
+        let longSamples: [Float]
+        do {
+            longSamples = try GigaAMMelExtractor.loadSamples(from: longStereoURL)
+        } catch {
+            fatalError("loadSamples(from:) unexpectedly threw for 72_000-frame 48 kHz stereo WAV: \(error)")
+        }
+        expect(abs(longSamples.count - 24_000) <= 512,
+               "48 kHz 1.5 s stereo WAV must resample to ~24_000 samples, got \(longSamples.count)")
+        var longPeak: Float = 0
+        for sample in longSamples {
+            expect(sample.isFinite, "multi-chunk resampled sample must be finite, got \(sample)")
+            longPeak = max(longPeak, abs(sample))
+        }
+        expect(longPeak > 0.2, "multi-chunk resampled stereo WAV must preserve synthetic sine signal")
+    }
+
     // MARK: - Helpers & Mock backend
+
+    private static func writeSyntheticPCM16WAV(
+        to url: URL,
+        sampleRate: Int,
+        channels: Int,
+        frameCount: Int
+    ) throws {
+        let bitsPerSample = 16
+        let bytesPerSample = bitsPerSample / 8
+        let blockAlign = channels * bytesPerSample
+        let byteRate = sampleRate * blockAlign
+        let dataSize = frameCount * blockAlign
+        let chunkSize = 36 + dataSize
+
+        var data = Data(capacity: 44 + dataSize)
+        func appendASCII(_ text: String) {
+            data.append(contentsOf: text.utf8)
+        }
+        func appendLE<T: FixedWidthInteger>(_ value: T) {
+            var littleEndian = value.littleEndian
+            withUnsafeBytes(of: &littleEndian) { data.append(contentsOf: $0) }
+        }
+
+        appendASCII("RIFF")
+        appendLE(UInt32(chunkSize))
+        appendASCII("WAVE")
+        appendASCII("fmt ")
+        appendLE(UInt32(16))
+        appendLE(UInt16(1))
+        appendLE(UInt16(channels))
+        appendLE(UInt32(sampleRate))
+        appendLE(UInt32(byteRate))
+        appendLE(UInt16(blockAlign))
+        appendLE(UInt16(bitsPerSample))
+        appendASCII("data")
+        appendLE(UInt32(dataSize))
+
+        let sr = Double(sampleRate)
+        for frame in 0..<frameCount {
+            let phase = 2.0 * Double.pi * 440.0 * Double(frame) / sr
+            let sample = Int16((0.5 * sin(phase) * Double(Int16.max)).rounded())
+            for _ in 0..<channels {
+                appendLE(sample)
+            }
+        }
+        try data.write(to: url)
+    }
 
     private static func makeSineSamples(count: Int, frequency: Double, amplitude: Float) -> [Float] {
         let sr = Double(GigaAMModelCatalog.sampleRate)

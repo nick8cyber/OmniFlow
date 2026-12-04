@@ -38,9 +38,12 @@ enum GigaAMMelExtractor {
             }
             var samples: [Float] = []
             samples.reserveCapacity(max(0, Int(audioFile.length)))
-            while true {
+            while audioFile.framePosition < audioFile.length {
+                let remaining = audioFile.length - audioFile.framePosition
+                let toRead = AVAudioFrameCount(min(AVAudioFramePosition(chunkFrames), remaining))
+                if toRead == 0 { break }
                 do {
-                    try audioFile.read(into: buffer, frameCount: chunkFrames)
+                    try audioFile.read(into: buffer, frameCount: toRead)
                 } catch {
                     throw TranscriptionError.audioPreparationFailed("Could not read audio frames.")
                 }
@@ -82,8 +85,15 @@ enum GigaAMMelExtractor {
                     outStatus.pointee = .endOfStream
                     return nil
                 }
+                let remaining = audioFile.length - audioFile.framePosition
+                if remaining <= 0 {
+                    reachedEOF = true
+                    outStatus.pointee = .endOfStream
+                    return nil
+                }
+                let toRead = AVAudioFrameCount(min(AVAudioFramePosition(chunkFrames), remaining))
                 do {
-                    try audioFile.read(into: inputBuffer, frameCount: chunkFrames)
+                    try audioFile.read(into: inputBuffer, frameCount: toRead)
                 } catch {
                     readFailed = true
                     reachedEOF = true
