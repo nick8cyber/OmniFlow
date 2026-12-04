@@ -308,6 +308,16 @@ Dev-сборка получает собственную копию за счё�
 Запускается только кнопкой пользователя (Settings → AI Provider или Setup, спека
 30 §6.4, §7.1). Состояния `GigaAMModelState` `[new]` публикуются на main queue.
 
+0. **Проверка ОС** `[new]`: `startDownload()` первым делом проверяет
+   `GigaAMModelCatalog.isRuntimeSupported` (веса ревизии — CoreML8,
+   `specificationVersion = 9`, macOS 15.0+; само приложение — macOS 13.0+). При
+   `false` — сразу `state = .failed("On-device GigaAM-v4 requires macOS 15 or newer.")`
+   (`GigaAMModelCatalog.unsupportedRuntimeMessage` `[new]`): без сетевого запроса,
+   без создания `.staging-<uuid>`, без вызова `MLModel.compileModel(at:)`; в тексте
+   нет слов `"offline"` / `"network"`. Затем guard конкурентности (§4a.5):
+   идёт загрузка или `isDeleting == true` → вызов игнорируется; иначе
+   `downloadGeneration += 1`, текущее значение захватывается задачей загрузки.
+
 1. `state = .downloading(progress: 0)`; создаётся `.staging-<uuid>` (`UUID().uuidString`)
    внутри каталога модели.
 2. 11 файлов скачиваются последовательно (`URLSession` download task) в
@@ -352,12 +362,33 @@ Dev-сборка получает собственную копию за счё�
   `revision` и `modelID` совпадают с каталогом и существуют 3 `.mlmodelc` +
   `tokens.json`; иначе `.notInstalled`. Оставшиеся от прерванной установки
   `.staging-*` удаляются.
-- `cancelDownload()`: отмена текущей загрузки, удаление staging,
-  `state = .notInstalled`.
+- `cancelDownload()`: отмена текущей загрузки, `downloadGeneration += 1` `[new]`,
+  удаление staging, `state = .notInstalled`.
 - `deleteModel()`: `GigaAMModelRuntime.shared.unload()` `[new]`, затем удаление всего
-  каталога `gigaam-v4-e2e-rnnt/`, `state = .notInstalled`.
+  каталога `gigaam-v4-e2e-rnnt/`, `state = .notInstalled` (порядок и сериализация
+  с `startDownload()` — §4a.5).
 - Диск: ~483 МБ скачивания + скомпилированные `.mlmodelc`; на пике установки
   ~1 ГБ. Логи менеджера — статичные сообщения без путей пользователя.
+
+### 4a.5 Конкурентность менеджера `[new]`
+
+- **Поколение загрузки** `downloadGeneration: UInt64` `[new]` (изменяется только на
+  main queue): инкремент в `startDownload()` и `cancelDownload()`. Задача загрузки
+  захватывает своё поколение и перед каждой публикацией `state` (прогресс,
+  `.verifying`, `.compiling`, `.ready`, `.failed`), перед очисткой ссылки на текущую
+  задачу и перед перемещением в `Compiled/` сравнивает его с текущим: при
+  несовпадении тихо удаляет свой staging и выходит, не трогая `state` и чужие
+  задачи. Сценарий «`Cancel` → сразу `Download`»: запоздавший финал
+  отменённой задачи не пишет `.notInstalled` / `.failed` поверх новой загрузки
+  и не обнуляет ссылку на новую задачу.
+- **Сериализация `deleteModel()` и `startDownload()`** `[new]`: `deleteModel()` на main
+  queue ставит `isDeleting = true`, отменяет текущую загрузку
+  (`downloadGeneration += 1`), затем во внутренней `Task { @MainActor in … }` (сам
+  метод остаётся синхронным) дожидается `await GigaAMModelRuntime.shared.unload()`,
+  затем удаляет каталог и только после этого ставит `state = .notInstalled`
+  и `isDeleting = false`. Пока `isDeleting == true`, `startDownload()` не стартует
+  (UI держит кнопку `Download` неактивной), поэтому новая установка не
+  может быть стёрта запоздавшим удалением каталога.
 
 ---
 
@@ -372,6 +403,8 @@ Dev-сборка получает собственную копию за счё�
 - [ ] Экспорт: NSSavePanel (`omniflow-case-<ISO с заменой:>-.zip`), ZIP из case.json + screenshot.jpg/png + WAV; case.json — схема из 3.3; сборка `/usr/bin/zip -r` через Process, код возврата → `.zipFailed`; replace/move на место назначения.
 - [ ] `is-recording`: путь `<AppSupport>/<AppName>/is-recording`, содержимое — Unix timestamp старта, запись/снятие на serial-очереди, ошибки глушатся.
 - [ ] `[new]` GigaAM-v4: каталог `<Application Support>/<AppName>/Models/gigaam-v4-e2e-rnnt/`; 11 файлов §4a.2 (`483_142_745` B) в `.staging-<uuid>`; размер + SHA-256 всех файлов строго до `MLModel.compileModel(at:)`; `Compiled/*.mlmodelc` + `tokens.json` + `model_info.json` + `install_receipt.json`; staging и исходные `.mlpackage` удаляются; `deleteModel()` выгружает runtime и стирает каталог.
+- [ ] `[new]` `startDownload()` на macOS < 15 (`GigaAMModelCatalog.isRuntimeSupported == false`) → сразу `.failed("On-device GigaAM-v4 requires macOS 15 or newer.")` без сети и компиляции.
+- [ ] `[new]` `downloadGeneration`: финальное состояние и очистка задачи — только при совпадении поколения; `deleteModel()` и `startDownload()` сериализованы через `isDeleting` (§4a.5).
 
 ---
 
@@ -384,5 +417,7 @@ Dev-сборка получает собственную копию за счё�
 | `GigaAMModelCatalog.artifacts` / `totalByteCount` / `revision`, `struct GigaAMArtifactFile` `[new]` | §4a.2 |
 | `GigaAMTokenizer(contentsOf:)` `[new]` | §4a.3 |
 | `GigaAMModelRuntime.shared.unload()` `[new]` | §4a.4 |
+| `GigaAMModelCatalog.isRuntimeSupported`, `GigaAMModelCatalog.unsupportedRuntimeMessage` (проверка macOS 15.0+ в `startDownload()`) `[new]` | §4a.3 |
+| `GigaAMModelManager.downloadGeneration`, `GigaAMModelManager.isDeleting` (private) `[new]` | §4a.3, §4a.4, §4a.5 |
 | `TranscriptionError.localModelInvalid(String)` `[new]` | §4a.3 |
 | Файлы `install_receipt.json`, `.staging-<uuid>`, `Compiled/*.mlmodelc` `[new]` | §4a.1 |

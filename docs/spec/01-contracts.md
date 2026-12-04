@@ -165,6 +165,28 @@ enum AIProvider: String, CaseIterable, Identifiable {
                                      // true у .gemini + smart ИЛИ .onDevice + .none
     func hasLLMBackend(onDeviceLLMBackend: OnDeviceLLMBackend) -> Bool   // [new]
                                      // false только у .onDevice + .none
+    func effectiveLLMProvider(onDeviceLLMBackend: OnDeviceLLMBackend) -> AIProvider?   // [new]
+                                     // .onDevice + .none → nil; .onDevice + гибрид →
+                                     // onDeviceLLMBackend.llmProvider (.gemini | .openAICompatible);
+                                     // .gemini / .openAICompatible → self. Никакого фолбэка
+                                     // на .openAICompatible при .none. Инвариант:
+                                     // (effectiveLLMProvider(...) != nil) == hasLLMBackend(...)
+    static let defaultLLMBaseURL: String    // [new] = "https://api.groq.com/openai/v1";
+                                     // AppState.defaultAPIBaseURL = AIProvider.defaultLLMBaseURL
+    static func resolveLLMBaseURL(provider: AIProvider?, apiBaseURL: String) -> String   // [new]
+                                     // provider == nil или .onDevice → "" (даже при непустом
+                                     // apiBaseURL); .gemini + пустой trimmed base →
+                                     // geminiValidationBaseURL; пустой → defaultLLMBaseURL;
+                                     // иначе trimmed apiBaseURL
+    static func resolveLLMAPIKey(provider: AIProvider?, apiBaseURL: String,
+                                 apiKey: String, transcriptionAPIKey: String) -> String   // [new]
+                                     // provider == nil или .onDevice → "" (даже при
+                                     // сохранённых groq_api_key / transcription_api_key);
+                                     // .gemini + пустой base → trimmed transcriptionAPIKey,
+                                     // если непуст, иначе apiKey; иначе apiKey
+                                     // Оба хелпера — чистые (без AppKit/UserDefaults), живут
+                                     // в Sources/AIProvider.swift (TEST_PRODUCTION_SOURCES) и
+                                     // покрываются GigaAMTests № 16 (спека 32 §12b)
     static let onDeviceBatchModel: String   // [new] = GigaAMModelCatalog.modelID = "gigaam-v4-e2e-rnnt"
     static func migrate(stored: String?, transcriptionModel: String) -> AIProvider
                                      // stored "onDevice" → .onDevice [new]; nil + GigaAM-модель → .onDevice [new]
@@ -288,13 +310,26 @@ final class AppState: ObservableObject, @unchecked Sendable {
     @Published var onDeviceLLMBackend: OnDeviceLLMBackend  // [new] "on_device_llm_backend", дефолт .none
     @Published var gigaAMComputeMode: GigaAMComputeMode    // [new] "gigaam_compute_mode", дефолт .cpuExact
     let gigaAMModelManager: GigaAMModelManager             // [new] состояние установки весов
+    var hasLLMBackend: Bool { get }                        // [new] = aiProvider.hasLLMBackend(onDeviceLLMBackend:)
     func setAIProvider(_ provider: AIProvider)             // уход с .onDevice → GigaAMModelRuntime.shared.unload() [new]
     func refreshAvailableModels()                          // .onDevice + .none → [] без сети [new]
     var resolvedLLMBaseURL: String { get }
-    static func resolveLLMBaseURL(provider: AIProvider, apiBaseURL: String) -> String
-    static func resolveLLMAPIKey(provider: AIProvider, apiBaseURL: String,
+                                     // = AIProvider.resolveLLMBaseURL(provider:
+                                     //   aiProvider.effectiveLLMProvider(onDeviceLLMBackend:), …) [new];
+                                     // .onDevice + .none → ""
+    private var resolvedLLMAPIKey: String { get }
+                                     // = AIProvider.resolveLLMAPIKey(provider:
+                                     //   aiProvider.effectiveLLMProvider(onDeviceLLMBackend:), …) [new];
+                                     // .onDevice + .none → "" даже при сохранённом groq_api_key
+    static func resolveLLMBaseURL(provider: AIProvider?, apiBaseURL: String) -> String
+    static func resolveLLMAPIKey(provider: AIProvider?, apiBaseURL: String,
         apiKey: String, transcriptionAPIKey: String) -> String
-                                     // при .onDevice вызываются с provider = onDeviceLLMBackend.llmProvider [new]
+                                     // параметр provider стал AIProvider? [new]; тела — делегация
+                                     // в AIProvider.resolveLLMBaseURL / resolveLLMAPIKey (§2.1).
+                                     // Все вызовы (включая init для contextService) передают
+                                     // provider = effectiveLLMProvider(onDeviceLLMBackend:);
+                                     // приватный effectiveLLMProvider с фолбэком
+                                     // `?? .openAICompatible` запрещён
     static func formattedTranscriptionError(_ error: Error) -> String
                                      // локальные ошибки — как есть, до эвристик [new]
 
@@ -693,6 +728,15 @@ enum GigaAMModelCatalog {                                    // [new]
     // runtime
     static let idleUnloadSeconds: TimeInterval = 300
     static let minimumTimeoutSeconds: TimeInterval = 60
+    // веса ревизии — CoreML8 (specificationVersion = 9): runtime только macOS 15.0+,
+    // сборка приложения остаётся macosx13.0 (спека 33 §2.1, ADR-0012)
+    static let minimumMacOSMajorVersion = 15                  // [new]
+    static func isRuntimeSupported(osMajorVersion: Int) -> Bool   // [new] osMajorVersion >= minimumMacOSMajorVersion
+    static var isRuntimeSupported: Bool { get }               // [new]
+                                     // if #available(macOS 15.0, *) { return true } else { return false }
+    static let unsupportedRuntimeMessage = "On-device GigaAM-v4 requires macOS 15 or newer."   // [new]
+                                     // текст отказа (менеджер → .failed, рантайм → localModelInvalid)
+    static let unsupportedRuntimeHint = "Requires macOS 15 or later"   // [new] подпись неактивной плитки (спека 30)
     static func handlesModel(_ model: String) -> Bool   // trim + caseInsensitive == modelID
 }
 
@@ -751,6 +795,8 @@ protocol GigaAMCoreMLBackend: AnyObject {    // [new]
 
 final class LiveGigaAMCoreMLBackend: GigaAMCoreMLBackend {   // [new]
     init(compiledDirectory: URL, computeMode: GigaAMComputeMode) throws
+                                     // [new] первой строкой: !GigaAMModelCatalog.isRuntimeSupported →
+                                     // localModelInvalid(unsupportedRuntimeMessage);
                                      // 3 × MLModel(contentsOf:configuration:) из Compiled/*.mlmodelc;
                                      // нет каталога → localModelNotInstalled, ошибка загрузки → localModelInvalid
 }
@@ -771,7 +817,11 @@ actor GigaAMModelRuntime {                   // [new]
     init(modelDirectory: URL = GigaAMModelManager.defaultModelDirectory(),
          idleUnloadSeconds: TimeInterval = GigaAMModelCatalog.idleUnloadSeconds)
     func prewarmIfNeeded(computeMode: GigaAMComputeMode) async
+                                     // !isRuntimeSupported → молча return [new]
     func transcribe(fileURL: URL, computeMode: GigaAMComputeMode) async throws -> String
+                                     // [new] !isRuntimeSupported → localModelInvalid(unsupportedRuntimeMessage)
+                                     // до загрузки; таймер простоя отменяется в НАЧАЛЕ вызова
+                                     // и перепланируется в defer (спека 10 §8.7)
     func unload()
 }
 
@@ -790,9 +840,14 @@ final class GigaAMModelManager: ObservableObject {   // [new]
     init(modelDirectory: URL = GigaAMModelManager.defaultModelDirectory())
     static func defaultModelDirectory() -> URL   // <Application Support>/<AppName>/Models/gigaam-v4-e2e-rnnt/
     func refreshState()
-    func startDownload()
-    func cancelDownload()
-    func deleteModel()
+    func startDownload()             // [new] !GigaAMModelCatalog.isRuntimeSupported → сразу
+                                     // .failed(unsupportedRuntimeMessage) без сетевого запроса;
+                                     // новое downloadGeneration; игнор во время deleteModel (спека 22 §4a)
+    func cancelDownload()            // [new] инкремент downloadGeneration
+    func deleteModel()               // [new] сериализован с startDownload (спека 22 §4a)
+    private var downloadGeneration: UInt64   // [new] финальное состояние и очистка задач
+                                     // пишутся только при совпадении поколения
+    private var isDeleting: Bool     // [new] true на время deleteModel(); startDownload() в этот момент не стартует
     static func verifyArtifact(_ artifact: GigaAMArtifactFile, at fileURL: URL) throws
                                      // размер + SHA-256; расхождение → localModelInvalid
     static func installVerifiedArtifacts(stagingDirectory: URL, modelDirectory: URL,
@@ -1479,7 +1534,7 @@ enum AppName {
 | `GigaAMModelCardContent` `[new]` (SettingsShared.swift) | `View` | `@ObservedObject var manager: GigaAMModelManager` | состояние установки «GigaAM-v4 (~483 MB)»: Download / прогресс + Cancel / Delete / Retry (Settings и Setup) |
 | `MicrophoneOptionRow` / `PermissionStatusRow` / `CooldownWarningView` | `View` | — | общие строки/предупреждения |
 | `SettingsCard` / `FormRow` / `InfoBanner` / `CopyButton` / `EmptyStateView` / `FnAdviceBanner` / `IconChip` (UITheme.swift) | `View` | — | UI-кит |
-| `ProviderCard` / `ProviderCardPair` / `OverlayPreviewCard` / `BrandHeader` (UITheme.swift) | `View` | — | плитки провайдера (`ProviderCardPair` — вертикальный `VStack(spacing: 10)` на 3 провайдера, ADR-0012), превью оверлея, шапка бренда |
+| `ProviderCard` / `ProviderCardPair` / `OverlayPreviewCard` / `BrandHeader` (UITheme.swift) | `View` | — | плитки провайдера (`ProviderCardPair` — вертикальный `VStack(spacing: 10)` на 3 провайдера, ADR-0012; на macOS < 15 плитка `.onDevice` `disabled` с подписью `"Requires macOS 15 or later"` `[new]`, спека 30 §6.3), превью оверлея, шапка бренда |
 | `SetupView` | `View` | `@EnvironmentObject AppState`, `@StateObject SetupTestHotkeyHarness`; `init(onComplete: @escaping () -> Void)` | визард из 7 шагов |
 | `SetupProviderSettingsSheet` | `View` (private) | — | лист настроек провайдера |
 | `HowToRow` / `InlineTranscribingDots` | `View` | — | шаги визарда |
@@ -1575,6 +1630,11 @@ final class RecordingOverlayManager {
 11. `[new]` Пять файлов `Sources/GigaAM*.swift` и типы §4.8 существуют с точными
     именами; `AIProvider.onDevice`, `OnDeviceLLMBackend`, три локальных кейса
     `TranscriptionError` и три новых члена `AppState` — по §2.1, §2.2, §4.1.
+12. `[new]` LLM-изоляция: `AIProvider.effectiveLLMProvider(onDeviceLLMBackend:)` и
+    чистые `AIProvider.resolveLLMBaseURL` / `resolveLLMAPIKey` возвращают `nil` / `""` /
+    `""` при `.onDevice` + `.none`; в `AppState` нет фолбэка `?? .openAICompatible`.
+13. `[new]` `GigaAMModelCatalog.isRuntimeSupported` (macOS 15.0+) проверяется до
+    скачивания, компиляции и загрузки моделей; target сборки остаётся macOS 13.0.
 
 ---
 
@@ -1590,6 +1650,11 @@ final class RecordingOverlayManager {
 | `Sources/GigaAMModelManager.swift`: `final class GigaAMModelManager`, `enum GigaAMModelState` `[new]` | `[new]` | §1.2, §4.8 |
 | `Tests/GigaAMTests.swift`: `enum GigaAMTests` `[new]` | `[new]` | §1.2 |
 | `AIProvider.onDevice`, `AIProvider.onDeviceBatchModel`, `AIProvider.hasLLMBackend(onDeviceLLMBackend:)`, обязательный параметр `onDeviceLLMBackend` (без дефолта) у `skipsLLMCleanup` `[new]` | `Sources/AIProvider.swift` | §2.1 |
+| `func AIProvider.effectiveLLMProvider(onDeviceLLMBackend:) -> AIProvider?` `[new]` | `Sources/AIProvider.swift` | §2.1, §2.2 |
+| `static let AIProvider.defaultLLMBaseURL`, `static func AIProvider.resolveLLMBaseURL(provider: AIProvider?, apiBaseURL:)`, `static func AIProvider.resolveLLMAPIKey(provider: AIProvider?, apiBaseURL:apiKey:transcriptionAPIKey:)` (`nil`/`.onDevice` → `""`) `[new]` | `Sources/AIProvider.swift` | §2.1 |
+| `AppState.hasLLMBackend`; параметр `provider: AIProvider?` у `AppState.resolveLLMBaseURL` / `resolveLLMAPIKey` (делегация в `AIProvider`) `[new]` | `Sources/AppState.swift` | §2.2 |
+| `GigaAMModelCatalog.minimumMacOSMajorVersion`, `isRuntimeSupported(osMajorVersion:)`, `isRuntimeSupported`, `unsupportedRuntimeMessage`, `unsupportedRuntimeHint` `[new]` | `Sources/GigaAMModelCatalog.swift` | §4.8 |
+| `GigaAMModelManager.downloadGeneration`, `GigaAMModelManager.isDeleting` (private) `[new]` | `Sources/GigaAMModelManager.swift` | §4.8 |
 | `enum OnDeviceLLMBackend` (+ `storageKey`, `title`, `llmProvider`) `[new]` | `Sources/AIProvider.swift` | §2.1 |
 | `AppState.onDeviceLLMBackend`, `AppState.gigaAMComputeMode`, `AppState.gigaAMModelManager`, параметр `hasLLMBackend` у `sessionNeedsLLMContext` `[new]` | `Sources/AppState.swift` | §2.2 |
 | `TranscriptionError.localModelNotInstalled` / `.localModelInvalid(String)` / `.localInferenceFailed(String)`, `TranscriptionError.isLocalModelError` `[new]` | `Sources/TranscriptionService.swift` | §4.1 |

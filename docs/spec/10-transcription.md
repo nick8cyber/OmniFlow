@@ -1005,6 +1005,13 @@ pre-emphasis и без нормализации амплитуды.
 | `GigaAMv4DecoderStep` (FLOAT32) | `token` Int32 `[1, 1]`, `h_in` / `c_in` Float32 `[1, 1, 320]` | `dec_out` `[1, 320]`, `h_out` / `c_out` `[1, 1, 320]` |
 | `GigaAMv4JointStep` (FLOAT32) | `enc_t` Float32 `[1, 768]`, `dec_t` Float32 `[1, 320]` | `logits` `[1, 1025]` (сырые логиты, argmax-инвариантны) |
 
+- **Формат весов и минимальная ОС** `[new]`: все три `model.mlmodel` ревизии
+  `4501b92b55f6a6d22adc2bbd3f58491b999e0d32` имеют `specificationVersion = 9`
+  (CoreML8), который компилируется и загружается только на **macOS 15.0+**.
+  Приложение по-прежнему собирается под `-target <arch>-apple-macosx13.0`
+  (`LSMinimumSystemVersion = 13.0`, спека 33 §2.1) ради облачных провайдеров;
+  локальный режим — runtime-требование `GigaAMModelCatalog.minimumMacOSMajorVersion = 15`
+  `[new]`, проверяемое через `GigaAMModelCatalog.isRuntimeSupported` `[new]` (§8.7).
 - **Stride-safe доступ**: чтение и запись всех `MLMultiArray` (`features`, `encoded`,
   `logits`, `h`, `c`) — только через `strides` (смещение = Σ `index[i] · strides[i]`),
   без предположения о C-contiguous раскладке. Поддерживаемые `dataType`:
@@ -1059,7 +1066,24 @@ pre-emphasis и без нормализации амплитуды.
   `loadSamples` → `chunkRanges` → на кусок `features` + `greedyDecode` + `decode` →
   склейка. Модели грузятся лениво (или заранее через
   `prewarmIfNeeded(computeMode:)` на старте записи); смена `computeMode` →
-  перезагрузка; после каждого вызова таймер простоя `300` c → `unload()`.
+  перезагрузка.
+- **Таймер авто-выгрузки** `[new]` (`idleUnloadSeconds = 300` c): в **начале**
+  `transcribe(fileURL:computeMode:)` — до загрузки моделей и до долгого
+  (10+ мин) прогона — запланированный таймер простоя отменяется (задача
+  таймера `cancel()` + сброс поколения таймера), чтобы `unload()` не сработал
+  посреди инференса; после завершения вызова (успех, ошибка или отмена,
+  через `defer`) таймер планируется заново. `prewarmIfNeeded(computeMode:)`
+  тоже отменяет старый таймер в начале и планирует новый в конце. Срабатывание
+  таймера выгружает модели, только если его поколение совпадает с текущим
+  и активного `transcribe` нет.
+- **Проверка ОС до загрузки моделей** `[new]`: `GigaAMModelRuntime.transcribe(fileURL:computeMode:)`
+  и `prewarmIfNeeded(computeMode:)` первым делом проверяют
+  `GigaAMModelCatalog.isRuntimeSupported` `[new]`; при `false` `transcribe`
+  сразу бросает `TranscriptionError.localModelInvalid("On-device GigaAM-v4 requires macOS 15 or newer.")`
+  (без чтения аудио, без `MLModel(contentsOf:)` и без сети; в тексте нет слов
+  `"offline"` / `"network"`), а `prewarmIfNeeded` молча возвращается.
+  `LiveGigaAMCoreMLBackend.init(compiledDirectory:computeMode:)` выполняет ту же
+  проверку первой строкой и бросает ту же ошибку (страховка для прямых вызовов).
 - Нет `install_receipt.json` / `Compiled/*.mlmodelc` → `.localModelNotInstalled`;
   ошибка `MLModel(contentsOf:configuration:)` или `tokens.json` ≠ 1024 →
   `.localModelInvalid(String)`; ошибка `prediction(from:)` или неожиданная форма →
@@ -1107,6 +1131,8 @@ pre-emphasis и без нормализации амплитуды.
 - [ ] `[new]` GigaAM-v4: `handlesModel` = trim + регистронезависимо `"gigaam-v4-e2e-rnnt"`; `init` не требует `baseURL`/`apiKey`; `attempts = 1`; таймаут `max(configured, 60)`; локальные ошибки non-retryable; realtime при локальной модели не стартует.
 - [ ] `[new]` Mel: 16 кГц, nFFT/win 320, hop 160, `center = false`, periodic Hann, DFT-базис `320×161` через `vDSP_mmul`, 64 HTK-фильтра `0...8000` Гц без нормировки, `ln(clamp(x, 1e-9, 1e9))`; `melFrames = min(2999, (n − 320) / 160 + 1)`, `< 320` → `""` без CoreML; `features [1, 64, 2999]` с нулевым хвостом + `length [1]` Int32.
 - [ ] `[new]` Нарезка `> 480_000`: silence valley в 25–30 с куска, окно 1600 / шаг 800, разрез по центру тихого окна; склейка через `" "`.
+- [ ] `[new]` macOS 15.0+ для CoreML8-весов (`specificationVersion = 9`): `GigaAMModelCatalog.isRuntimeSupported == false` → `GigaAMModelRuntime.transcribe` / `LiveGigaAMCoreMLBackend.init` бросают `localModelInvalid("On-device GigaAM-v4 requires macOS 15 or newer.")` до загрузки моделей и без сети; сборка остаётся под `macosx13.0`.
+- [ ] `[new]` `GigaAMModelRuntime`: таймер авто-выгрузки 300 c отменяется в начале `transcribe` (и `prewarmIfNeeded`) и перепланируется после завершения; устаревший таймер (другое поколение) не выгружает модели.
 - [ ] `[new]` RNN-T: `validFrames` по формуле §8.5; стартовый `DecoderStep(1024, zeros)`; blank → следующий `t` без `DecoderStep`; ≤ 10 символов на шаг; `Task.checkCancellation()` на каждом `t`; все `MLMultiArray` по `strides`; токенайзер 1024 / skip `<unk>` / `▁ → " "`.
 
 ---
@@ -1118,6 +1144,8 @@ pre-emphasis и без нормализации амплитуды.
 | `AIProvider.onDevice`, `AIProvider.onDeviceBatchModel`, параметр `onDeviceLLMBackend` у `skipsLLMCleanup` `[new]` | §1.1 |
 | `enum OnDeviceLLMBackend` (`on_device_llm_backend`) `[new]` | §1.1 |
 | `GigaAMModelCatalog` (`handlesModel(_:)`, константы mel/RNN-T, `minimumTimeoutSeconds`) `[new]` | §1, §1.1, §3.2, §8 |
+| `GigaAMModelCatalog.minimumMacOSMajorVersion = 15`, `isRuntimeSupported(osMajorVersion:)`, `isRuntimeSupported` `[new]` | §8.4, §8.7 |
+| Отмена таймера авто-выгрузки в начале `GigaAMModelRuntime.transcribe(fileURL:computeMode:)` (поколение таймера) `[new]` | §8.7 |
 | `GigaAMComputeMode` (`gigaam_compute_mode`) `[new]` | §3.1, §8.4 |
 | `GigaAMMelExtractor` (`loadSamples(from:)`, `chunkRanges(for:)`, `logMelSpectrogram(_:)`, `features(for:)`), `GigaAMMelFeatures` `[new]` | §8.1–8.3 |
 | `GigaAMCoreMLBackend`, `LiveGigaAMCoreMLBackend`, `GigaAMTranscriber` (`greedyDecode`, `validEncodedFrames`), `GigaAMModelRuntime` (`shared`, `transcribe(fileURL:computeMode:)`, `prewarmIfNeeded(computeMode:)`, `unload()`) `[new]` | §3.4, §8.4–8.7 |

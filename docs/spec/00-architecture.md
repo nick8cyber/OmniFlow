@@ -923,6 +923,11 @@ async -> (finalTranscript: String, outcome: TranscriptProcessingOutcome, prompt:
 `!aiProvider.hasLLMBackend(onDeviceLLMBackend:)` `[new]` (только `.onDevice` + `.none`)
 действуют сетевые стопы из §4.14 (Edit Mode и перевод без запросов; Edit Mode
 отсекается ещё на старте записи, §2.6; проверка в шаге 2 — страховка).
+Все LLM-сервисы (`PostProcessingService`, `AppContextService`, `/models`) получают
+`resolvedLLMBaseURL` / `resolvedLLMAPIKey`, вычисленные через
+`aiProvider.effectiveLLMProvider(onDeviceLLMBackend:)` `[new]`: при `.onDevice` + `.none`
+(`effectiveLLMProvider == nil`) оба равны `""` — даже если в хранилище остались
+`groq_api_key` / `transcription_api_key` / `api_base_url` (§4.14, «LLM endpoint/ключ»).
 
 1. Пустой trimmed raw → `("", .skippedEmptyRawTranscript, "")`.
 2. `intent = .command` → `postProcessingService.commandTransform(...)`; успех →
@@ -1237,8 +1242,10 @@ Paste Again внутри окна восстановления совпадал�
   `prewarmIfNeeded(computeMode:)` `[new]`, если модель установлена
   (`gigaAMModelManager.state == .ready`);
 - авто-выгрузка — через `GigaAMModelCatalog.idleUnloadSeconds = 300` c `[new]`
-  после последнего прогрева или инференса (каждый вызов перезапускает
-  таймер простоя);
+  после последнего прогрева или инференса; таймер отменяется в НАЧАЛЕ
+  `transcribe` / `prewarmIfNeeded` (до долгого прогона) и перепланируется после
+  завершения, устаревший таймер (другое поколение) модели не выгружает
+  (спека 10 §8.7) `[new]`;
 - немедленная выгрузка `unload()` `[new]` — при `setAIProvider(_:)` с `.onDevice`
   на другой провайдер, при смене `gigaAMComputeMode` и в
   `GigaAMModelManager.deleteModel()` `[new]`.
@@ -1255,17 +1262,34 @@ Paste Again внутри окна восстановления совпадал�
 | Edit Mode (`SessionIntent.command`) | **старт:** `resolveSessionIntent` → `rejectCommandModeLLMBackendRequirement(triggerMode:)` `[new]` (§2.6) — мгновенный отказ ДО начала записи: запись не запускается, `errorMessage`/`statusText`/тост = `"Edit Mode needs an LLM backend — select one in Settings → AI Provider."`, без сети и без вставки. **Страховка** (бэкенд снят во время записи, повтор из истории): `processTranscript` сразу возвращает `("", .commandModeFailedFallback(invocation:), "")` без `commandTransform` и сети; вставка отменяется (ADR-0009); в ветке `.commandModeFailedFallback` (`Sources/AppState.swift:1719-1726`) при `!aiProvider.hasLLMBackend(onDeviceLLMBackend:)` `errorMessage` и тост = `"Edit Mode needs an LLM backend — select one in Settings → AI Provider."` вместо общего `"Edit mode failed — paste cancelled. The dictated text is kept in History."` (спека 11 §11). При повторе из истории (`finishRetry`) ветка вставки не выполняется: в записи истории фиксируется `postProcessingStatus = "Edit mode failed — paste cancelled (<automatic\|manual>)"` (`debugStatus = "Retried"`), `errorMessage` не перезаписывается, буфер обмена и `lastTranscript` не трогаются (пустой результат) | `commandTransform` через бэкенд |
 | Output Language | перевод не запрашивается: `(trimmedRaw, .preservedExactWordingTranslationFailedFallback, "")` | `translateVerbatim` / cleanup с `applyOutputLanguage` |
 | Realtime WebSocket | не открывается (§4.6) | не открывается (§4.6) |
-| LLM endpoint/ключ | — | `resolveLLMBaseURL(provider:apiBaseURL:)` / `resolveLLMAPIKey(provider:apiBaseURL:apiKey:transcriptionAPIKey:)` с `provider = onDeviceLLMBackend.llmProvider` `[new]` (`.gemini` → шим Google с тем же ключом, `.openAICompatible` → `api_base_url`) |
+| LLM endpoint/ключ | `resolvedLLMBaseURL == ""` и `resolvedLLMAPIKey == ""` `[new]`: `aiProvider.effectiveLLMProvider(onDeviceLLMBackend: .none) == nil` → `AIProvider.resolveLLMBaseURL(provider: nil, …)` / `AIProvider.resolveLLMAPIKey(provider: nil, …)` возвращают `""` даже при сохранённых `groq_api_key` / `transcription_api_key` / `api_base_url`; фолбэка на `.openAICompatible` нет | `AIProvider.resolveLLMBaseURL(provider:apiBaseURL:)` / `AIProvider.resolveLLMAPIKey(provider:apiBaseURL:apiKey:transcriptionAPIKey:)` `[new]` с `provider = aiProvider.effectiveLLMProvider(onDeviceLLMBackend:)` `[new]` (`.gemini` → шим Google с тем же ключом, `.openAICompatible` → `api_base_url`) |
+| Settings → Processing → Context `Test` | кнопка `Test` в `ContextPromptCard` отключена с пояснением (спека 30 §6.5) `[new]`; `runTest()` дополнительно делает `guard appState.hasLLMBackend else { return }` до `makeAppContextService()` / `collectContext()` — ни скриншота, ни запроса | как сейчас |
 
 Сетевые стопы `.none` реализуются проверкой `hasLLM` до создания любого
 запроса: `resolveSessionIntent` (отказ Edit Mode на старте, §2.6 `[new]`),
 `sessionNeedsLLMContext(intent:preserveExactWording:skipsLLMCleanup:outputLanguage:hasLLMBackend:)`
 (параметр `hasLLMBackend` `[new]`, `false` → функция возвращает `false`),
 ветка `.command` и ветка перевода в `processTranscript`, guard в
-`refreshAvailableModels()`. Отмена (`Esc` → `cancelTranscription()`) отменяет
+`refreshAvailableModels()`, guard `appState.hasLLMBackend` `[new]` в `runTest()`
+карточки Context во вкладке Processing. Второй рубеж — пустые
+`resolvedLLMBaseURL` / `resolvedLLMAPIKey` `[new]`: даже пропущенная проверка
+не может унести сохранённый ключ на Groq или custom `api_base_url`
+(`AppContextService` при пустом `apiKey` LLM-инференс не запускает, §4.5;
+пустой base URL не даёт валидного URL запроса). Отмена (`Esc` → `cancelTranscription()`) отменяет
 `transcriptionTask`; жадный декодер вызывает `try Task.checkCancellation()` на
 каждом фрейме энкодера и между кусками (спека 10 §8.5), поэтому CPU освобождается
 без дожидания конца инференса.
+
+**Поддержка ОС** `[new]`. Веса ревизии `4501b92b…` — CoreML8
+(`specificationVersion = 9`) и требуют macOS 15.0+, тогда как приложение
+собирается и запускается с macOS 13.0 (`LSMinimumSystemVersion = 13.0`, спека 33).
+На macOS < 15 (`GigaAMModelCatalog.isRuntimeSupported == false` `[new]`) плитка
+`On-Device (GigaAM-v4)` неактивна в Setup и Settings (спека 30), скачивание весов
+отказывает до сети (спека 22 §4a), а рантайм — до загрузки моделей
+(спека 10 §8.7) с текстом `"On-device GigaAM-v4 requires macOS 15 or newer."`.
+Ранее сохранённый `ai_provider = "onDevice"` на такой системе не
+переписывается молча: диктовка завершается этой ошибкой (§2.10, локальные
+ошибки показываются как есть), а пользователь выбирает облачный провайдер.
 
 **Приватность.** В режиме `.none` аудио, транскрипт, выделение и скриншоты
 не покидают Mac. Логи локального транспорта (`os_log`, категория
@@ -1319,6 +1343,11 @@ Paste Again внутри окна восстановления совпадал�
     запроса (контекст, `/models`, Edit Mode, перевод, realtime); Edit Mode отказывает
     на старте до записи (§2.6); локальные ошибки и локальный таймаут не
     подменяются на `"No internet — check connection"` (§2.10).
+16. `[new]` При `.onDevice` + `.none` `resolvedLLMBaseURL == ""` и
+    `resolvedLLMAPIKey == ""` через `AIProvider.effectiveLLMProvider(onDeviceLLMBackend:)`
+    (без фолбэка на `.openAICompatible`); Context → `Test` недоступен и защищён
+    guard `hasLLMBackend`; на macOS < 15 локальный режим недоступен до любого
+    скачивания/загрузки моделей.
 
 ---
 
@@ -1328,6 +1357,9 @@ Paste Again внутри окна восстановления совпадал�
 |---|---|
 | `AIProvider.onDevice`, `AIProvider.onDeviceBatchModel` `[new]` | §1.8, §2.2, §4.14 |
 | `AIProvider.hasLLMBackend(onDeviceLLMBackend:)`, обязательный параметр `onDeviceLLMBackend` (без дефолта) у `skipsLLMCleanup` `[new]` | §1.8, §4.3, §4.14 |
+| `AIProvider.effectiveLLMProvider(onDeviceLLMBackend:) -> AIProvider?`, `AIProvider.resolveLLMBaseURL(provider: AIProvider?, …)` / `AIProvider.resolveLLMAPIKey(provider: AIProvider?, …)` (`nil` → `""`) `[new]` | §4.3, §4.14 |
+| `AppState.hasLLMBackend`, guard `hasLLMBackend` в Context `Test` (`ProcessingTab`) `[new]` | §4.14 |
+| `GigaAMModelCatalog.isRuntimeSupported` (macOS 15.0+ для CoreML8-весов) `[new]` | §4.14 |
 | `enum OnDeviceLLMBackend` + `llmProvider`, ключ `on_device_llm_backend` `[new]` | §1.8, §2.2, §2.3, §4.14 |
 | `enum GigaAMComputeMode`, ключ `gigaam_compute_mode` `[new]` | §2.2, §2.3, §4.14 |
 | `Sources/GigaAMModelCatalog.swift`, `GigaAMModelCatalog`, `GigaAMArtifactFile` `[new]` (+ константы `idleUnloadSeconds`, `minimumTimeoutSeconds`, `totalByteCount`, `maxWindowSamples`) | §1.4, §2.1 |

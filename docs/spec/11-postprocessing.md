@@ -562,7 +562,7 @@ split по { "\n", ",", ";" } → trim каждого → filter непусты�
 | `.gemini` | `smart` | `true` | `true` | cleanup пропущен; Edit Mode/перевод/контекст — шим Google |
 | `.gemini` | `verbatim` | `false` | `true` | все через шим Google |
 | `.openAICompatible` | — | `false` | `true` | все через `api_base_url` |
-| `.onDevice` `[new]` | `.none` `[new]` | `true` | `false` | **ни одного запроса**: cleanup пропущен, Edit Mode → ошибка, перевод → фолбэк, контекст не снимается |
+| `.onDevice` `[new]` | `.none` `[new]` | `true` | `false` | **ни одного запроса**: cleanup пропущен, Edit Mode → ошибка, перевод → фолбэк, контекст не снимается; `effectiveLLMProvider(onDeviceLLMBackend:) == nil` `[new]` → `resolvedLLMBaseURL == ""` и `resolvedLLMAPIKey == ""` (спека 01 §2.1) |
 | `.onDevice` `[new]` | `.gemini` `[new]` | `false` | `true` | все через шим Google (`resolveLLMBaseURL(provider: .gemini, …)`) |
 | `.onDevice` `[new]` | `.openAICompatible` `[new]` | `false` | `true` | все через `api_base_url` (`resolveLLMBaseURL(provider: .openAICompatible, …)`) |
 
@@ -624,3 +624,4 @@ split по { "\n", ",", ";" } → trim каждого → filter непусты�
 - Параметр `onDeviceLLMBackend` (обязательный, без дефолта) у `AIProvider.skipsLLMCleanup(geminiTranscriptionMode:onDeviceLLMBackend:)` `[new]` — §11.
 - `AppState.rejectCommandModeLLMBackendRequirement(triggerMode:)` (private) `[new]` — §11, спека 00 §2.6.
 - `AIProvider.hasLLMBackend(onDeviceLLMBackend:)` `[new]` — §11.
+- `AIProvider.effectiveLLMProvider(onDeviceLLMBackend:) -> AIProvider?` `[new]` — §11 (пустые LLM-URL/ключ при `.onDevice` + `.none`, спека 01 §2.1).

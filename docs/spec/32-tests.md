@@ -580,7 +580,7 @@ Translate (`translateVerbatim`, spec 11 §4.7):
 ## 12b. GigaAMTests (спека 10 §8, 22 §4a, ADR-0012) `[new]`
 
 Файл `Tests/GigaAMTests.swift` `[new]`, `enum GigaAMTests` `[new]`; `run()` вызывает
-14 тестов. Все проверки детерминированы: **без сети, без 483 МБ весов и без
+16 тестов. Все проверки детерминированы: **без сети, без 483 МБ весов и без
 реального аудио** — синтетические сигналы (синус 440 Гц, тишина,
 псевдослучайный шум из фиксированного LCG-сида), синтетические
 токены, скриптованный in-process `MockGigaAMBackend: GigaAMCoreMLBackend` (счётчики
@@ -697,6 +697,35 @@ Mel front-end (`GigaAMMelExtractor`, спека 10 §8.3):
     компоновку не входит; контракт `formattedTranscriptionError` закреплён через
     `isLocalModelError` и инвариант текстов, спека 01 §4.1.)
 
+Поддержка ОС и LLM-изоляция (спека 01 §2.1, §4.8; 00 §4.14; ADR-0012):
+15. **testRuntimeSupportRequiresMacOS15** `[new]` —
+    `GigaAMModelCatalog.minimumMacOSMajorVersion == 15`;
+    `isRuntimeSupported(osMajorVersion:)`: `13 → false`, `14 → false`, `15 → true`,
+    `26 → true`; `unsupportedRuntimeMessage == "On-device GigaAM-v4 requires macOS 15 or newer."`
+    и в нижнем регистре не содержит `"offline"` / `"network"`;
+    `unsupportedRuntimeHint == "Requires macOS 15 or later"`. Свойство
+    `isRuntimeSupported` (через `#available`) в тесте не утверждается — зависит
+    от ОС раннера.
+16. **testOnDeviceNoneIsolatesLLMCredentials** `[new]` —
+    `AIProvider.onDevice.effectiveLLMProvider(onDeviceLLMBackend: .none) == nil`;
+    `.onDevice` + `.gemini` → `.gemini`, `.onDevice` + `.openAICompatible` →
+    `.openAICompatible`; `.gemini` / `.openAICompatible` при любом бэкенде → `self`;
+    для всех 3 × 3 комбинаций `(effectiveLLMProvider != nil) == hasLLMBackend`.
+    Синтетические «сохранённые» значения `apiKey = "gsk_test_groq"`,
+    `transcriptionAPIKey = "AIza_test_gemini"`, `apiBaseURL = "https://llm.example.invalid/v1"`:
+    `AIProvider.resolveLLMBaseURL(provider: nil, apiBaseURL: <custom>) == ""`,
+    `resolveLLMBaseURL(provider: nil, apiBaseURL: "") == ""`,
+    `resolveLLMAPIKey(provider: nil, …) == ""` (и при пустом, и при custom `apiBaseURL`),
+    то же `""` для `provider: .onDevice` и для
+    `provider: AIProvider.onDevice.effectiveLLMProvider(onDeviceLLMBackend: .none)`;
+    гибрид и облако не сломаны: `resolveLLMBaseURL(provider: .gemini, apiBaseURL: "") ==
+    AIProvider.geminiValidationBaseURL`, `resolveLLMAPIKey(provider: .gemini, apiBaseURL: "", …) ==
+    "AIza_test_gemini"`, `resolveLLMBaseURL(provider: .openAICompatible, apiBaseURL: "") ==
+    AIProvider.defaultLLMBaseURL`, `resolveLLMBaseURL(provider: .openAICompatible,
+    apiBaseURL: " https://llm.example.invalid/v1 ") == "https://llm.example.invalid/v1"`,
+    `resolveLLMAPIKey(provider: .openAICompatible, …) == "gsk_test_groq"`. Ключи —
+    выдуманные строки, не секреты.
+
 ---
 
 ## 13. Матрица «сьют → продакшн-файл»
@@ -746,7 +775,7 @@ Mel front-end (`GigaAMMelExtractor`, спека 10 §8.3):
 - [ ] AppSettingsDefaults: command mode `false`, manual modifier `option` (§12)
 - [ ] PasteboardPolicy: 4 теста §12a — маркеры Universal Clipboard, пропуск snapshot для remote и при отключённом preserveClipboard, фильтрация lazy file promises, 4 transient-маркера (§12a)
 - [ ] AIProvider: миграция по модели, batch/live-подстройка при смене провайдера, skipsLLMCleanup по режиму smart/verbatim (§8d)
-- [ ] `[new]` GigaAM: 14 тестов §12b — mel (`32_000 → 199`, `480_000 → 2999`, `< 320 → 0`, `[1, 64, 2999]`, Hann, 64 HTK, `ln(clamp)`), silence-valley chunking, токенайзер, жадный RNN-T на моке (blank / multi-symbol / кап 10 / strides), манифест 11 файлов `483_142_745` B, SHA-256 с отказом на 1 байте до компиляции, маршрутизация `onDevice` / `OnDeviceLLMBackend`, `TranscriptionService` без ключа и URL, `attempts == 1`, non-retryable локальные ошибки, защита от подмены на «No internet»
+- [ ] `[new]` GigaAM: 16 тестов §12b — mel (`32_000 → 199`, `480_000 → 2999`, `< 320 → 0`, `[1, 64, 2999]`, Hann, 64 HTK, `ln(clamp)`), silence-valley chunking, токенайзер, жадный RNN-T на моке (blank / multi-symbol / кап 10 / strides), манифест 11 файлов `483_142_745` B, SHA-256 с отказом на 1 байте до компиляции, маршрутизация `onDevice` / `OnDeviceLLMBackend`, `TranscriptionService` без ключа и URL, `attempts == 1`, non-retryable локальные ошибки, защита от подмены на «No internet», `isRuntimeSupported(osMajorVersion:)` (`13/14 → false`, `15/26 → true`), `effectiveLLMProvider` и пустые LLM-URL/ключ при `onDevice + none`
 - [ ] Тесты без сети и без AppKit-зависимостей; компоновка только с TEST_PRODUCTION_SOURCES (спека 33)
 
 ---
@@ -755,8 +784,10 @@ Mel front-end (`GigaAMMelExtractor`, спека 10 §8.3):
 
 | Сущность | Раздел |
 |---|---|
-| `Tests/GigaAMTests.swift`, `enum GigaAMTests` (14 тестов), вызов `GigaAMTests.run()` в `TestMain` `[new]` | §1.1, §12b |
+| `Tests/GigaAMTests.swift`, `enum GigaAMTests` (16 тестов), вызов `GigaAMTests.run()` в `TestMain` `[new]` | §1.1, §12b |
+| тесты 15 `testRuntimeSupportRequiresMacOS15` и 16 `testOnDeviceNoneIsolatesLLMCredentials` `[new]` | §12b |
 | тестовый двойник `MockGigaAMBackend: GigaAMCoreMLBackend` (private в `GigaAMTests.swift`) `[new]` | §12b |
 | `static func GigaAMMelExtractor.hzToMelHTK(_ hz: Double) -> Double`, `static func GigaAMMelExtractor.melToHzHTK(_ mel: Double) -> Double` `[new]` (тест 4) | §12b |
 | проверяемые продакшн-сущности: `GigaAMModelCatalog`, `GigaAMArtifactFile`, `GigaAMComputeMode`, `GigaAMMelExtractor`, `GigaAMMelFeatures`, `GigaAMTokenizer`, `GigaAMCoreMLBackend`, `GigaAMTranscriber`, `GigaAMModelManager` `[new]` | §12b, §13 |
 | `AIProvider.onDevice`, `OnDeviceLLMBackend`, обязательный параметр `onDeviceLLMBackend` у `skipsLLMCleanup`, `TranscriptionError.local*`, `isLocalModelError`, `transcriptionAttempts(forModel:)`, `effectiveTimeoutSeconds(forModel:configuredSeconds:)`, `timeoutError(forModel:timeoutSeconds:)` `[new]` | §8d, §12b |
+| `AIProvider.effectiveLLMProvider(onDeviceLLMBackend:)`, `AIProvider.defaultLLMBaseURL`, `AIProvider.resolveLLMBaseURL(provider:apiBaseURL:)`, `AIProvider.resolveLLMAPIKey(provider:apiBaseURL:apiKey:transcriptionAPIKey:)`, `GigaAMModelCatalog.minimumMacOSMajorVersion` / `isRuntimeSupported(osMajorVersion:)` / `unsupportedRuntimeMessage` / `unsupportedRuntimeHint` `[new]` | §12b |

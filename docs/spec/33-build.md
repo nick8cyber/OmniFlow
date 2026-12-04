@@ -130,6 +130,21 @@ swiftc -parse-as-library \
 финальный бинарник + удаление промежуточных. Минимальная ОС — **macOS 13.0**
 (и в swiftc target, и в Info.plist `LSMinimumSystemVersion`).
 
+**Target сборки vs runtime-требование локальной модели** `[new]`:
+
+| Что | Минимальная macOS | Где задано |
+|---|---|---|
+| Приложение целиком (облачные провайдеры `gemini` / `openAICompatible`) | **13.0** | `-target <arch>-apple-macosx13.0`, `LSMinimumSystemVersion = 13.0` — **не меняются** |
+| Локальный режим `AIProvider.onDevice` (GigaAM-v4, CoreML8, `specificationVersion = 9`) | **15.0** | runtime: `GigaAMModelCatalog.minimumMacOSMajorVersion = 15`, `isRuntimeSupported` (`#available(macOS 15.0, *)`) `[new]` |
+
+Веса в бандл не входят и компилируются на машине пользователя
+(`MLModel.compileModel(at:)`, спека 22 §4a), поэтому сборка не требует поднимать
+target: на macOS 13–14 приложение запускается, а локальный режим недоступен
+(плитка `disabled`, спека 30 §6.0; отказ скачивания и рантайма — спека 22 §4a.3,
+10 §8.7). Код локального режима использует только API, доступные с macOS 13
+(`#available` нужен лишь для проверки формата весов), и `make typecheck` с
+`-target …-macosx13.0 -warnings-as-errors` проходит без предупреждений.
+
 `-parse-as-library` обязателен: в дереве нет main-файла для app-цели
 (точка входа — `@main` в `App.swift`, который Swift сам оборачивает).
 
@@ -302,6 +317,7 @@ CoreML-инференс и `MLModel.compileModel(at:)` работают под H
 - [ ] Entitlements: только com.apple.security.device.audio-input = true (локальная модель `[new]` новых ключей не добавляет)
 - [ ] `[new]` `make ARCH=universal CODESIGN_IDENTITY=-` — exit 0, бинарник `arm64` + `x86_64` (`lipo -archs`), веса GigaAM в бандл не копируются
 - [ ] Info.plist: все ключи §5, LSUIElement, LSMinimumSystemVersion 13.0, CFBundleVersion == CFBundleShortVersionString; OmniFlowBuildTag добавляет CI
+- [ ] `[new]` Target сборки остаётся `macosx13.0`; runtime-требование macOS 15.0+ для CoreML8-весов GigaAM проверяется `GigaAMModelCatalog.isRuntimeSupported` (§2.1), а не поднятием `LSMinimumSystemVersion`
 
 ---
 
@@ -311,3 +327,4 @@ CoreML-инференс и `MLModel.compileModel(at:)` работают под H
 |---|---|
 | `Sources/GigaAMMelExtractor.swift`, `Sources/GigaAMModelCatalog.swift`, `Sources/GigaAMModelManager.swift`, `Sources/GigaAMTokenizer.swift`, `Sources/GigaAMTranscriber.swift` в `TEST_PRODUCTION_SOURCES` `[new]` | §1 |
 | `Tests/GigaAMTests.swift` в `TEST_SOURCES` `[new]` | §1 |
+| Runtime-требование macOS 15.0+ для `AIProvider.onDevice` (`GigaAMModelCatalog.minimumMacOSMajorVersion`, `isRuntimeSupported`) при target сборки macOS 13.0 `[new]` | §2.1 |

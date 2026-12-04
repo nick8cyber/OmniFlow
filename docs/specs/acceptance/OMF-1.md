@@ -17,7 +17,7 @@
 | # | Команда | Ожидание | Где описано |
 |---|---|---|---|
 | 1 | `make typecheck` | exit `0`, вывод без `warning:` / `error:` (`-warnings-as-errors`) | спека 33 §3.1 |
-| 2 | `make test` | exit `0`, последняя строка `OmniFlowTests passed`; `GigaAMTests` `[new]` — 14 тестов | спека 32 §1.1, §12b |
+| 2 | `make test` | exit `0`, последняя строка `OmniFlowTests passed`; `GigaAMTests` `[new]` — 16 тестов (включая № 15 `isRuntimeSupported(osMajorVersion:)`: `13/14 → false`, `15/26 → true` и № 16 `effectiveLLMProvider` + пустые LLM-URL/ключ при `onDevice + none` `[new]`) | спека 32 §1.1, §12b |
 | 3 | `make check` | exit `0` (`typecheck` + `test` + `validate`) | спека 33 §3.1 |
 | 4 | `make ARCH=universal CODESIGN_IDENTITY=-` | exit `0`; `lipo -archs "build/OmniFlow Dev.app/Contents/MacOS/OmniFlow Dev"` → `x86_64 arm64`; `plutil -p OmniFlow.entitlements` — один ключ `com.apple.security.device.audio-input` | спека 33 §2.1, §4 |
 | 5 | `git diff --check` | exit `0`, пустой вывод | `AGENTS.md` |
@@ -32,7 +32,11 @@
 > Договор покрывает сборку и детерминированные тесты. По `AGENTS.md` изменения,
 > затрагивающие микрофон, подписанное приложение и скачивание весов, требуют
 > отдельного ручного теста до merge: установка модели, диктовка в режиме
-> `onDevice` без сети, отмена по `Esc`, гибрид с LLM-бэкендом. Сборка с
+> `onDevice` без сети, отмена по `Esc`, гибрид с LLM-бэкендом;
+> `onDevice + none`: Edit Mode (automatic и manual) отклоняется до записи с
+> подсказкой; Context → Test недоступен/не шлёт запросов `[new]`; на macOS < 15
+> (если есть стенд) плитка On-Device неактивна с «Requires macOS 15 or later» `[new]`.
+> Сборка с
 > `CODESIGN_IDENTITY=-` — только проверка компиляции, её не устанавливают в
 > `/Applications`.
 
@@ -44,4 +48,7 @@
 | `enum GigaAMTests` (`Tests/GigaAMTests.swift`) | спека 32 §12b | `[new]` |
 | `GigaAMMelExtractor`, `GigaAMTokenizer`, `GigaAMTranscriber`, `GigaAMModelManager`, `GigaAMModelCatalog` | спека 01 §4.8 | `[new]` |
 | `AIProvider.onDevice`, `OnDeviceLLMBackend` | спека 01 §2.1 | `[new]` |
+| `AIProvider.effectiveLLMProvider(onDeviceLLMBackend:)`, `AIProvider.resolveLLMBaseURL` / `resolveLLMAPIKey` (`provider: AIProvider?`) | спека 01 §2.1; 32 §12b, тест 16 | `[new]` |
+| `GigaAMModelCatalog.minimumMacOSMajorVersion`, `isRuntimeSupported(osMajorVersion:)`, `isRuntimeSupported` | спека 01 §4.8; 32 §12b, тест 15 | `[new]` |
+| Ручная проверка `onDevice + none` (Edit Mode до записи, Context → Test) и macOS < 15 | блок `IMPORTANT` | `[new]` |
 | `TranscriptionError.localModelNotInstalled` / `.localModelInvalid(String)` / `.localInferenceFailed(String)`, `isLocalModelError` | спека 01 §4.1 | `[new]` |

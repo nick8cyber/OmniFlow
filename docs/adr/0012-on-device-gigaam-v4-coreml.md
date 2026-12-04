@@ -26,6 +26,18 @@
    16 кГц mono `Float32`), `CryptoKit` (`SHA256`), `Foundation`. Сборка
    остаётся `swiftc` + `Makefile` (`arm64` и `x86_64`, `ARCH=universal`);
    новых зависимостей и entitlements нет.
+   **Target сборки и runtime разделены** `[new]`: приложение по-прежнему
+   собирается под `-target <arch>-apple-macosx13.0` (`LSMinimumSystemVersion = 13.0`)
+   и работает на macOS 13+ с облачными провайдерами, но все три
+   `model.mlmodel` ревизии имеют `specificationVersion = 9` (CoreML8), поэтому
+   локальный режим `onDevice` поддерживается **только на macOS 15.0+**
+   (`GigaAMModelCatalog.minimumMacOSMajorVersion = 15`,
+   `isRuntimeSupported(osMajorVersion:)`, `isRuntimeSupported` `[new]`). На
+   macOS < 15 плитка `On-Device (GigaAM-v4)` неактивна («Requires macOS 15 or
+   later»), а `GigaAMModelManager.startDownload()` и `GigaAMModelRuntime` отказывают
+   до сети и компиляции с текстом `"On-device GigaAM-v4 requires macOS 15 or newer."`.
+   Поднимать target всего приложения до 15.0 не стали: это отрезало бы
+   пользователей macOS 13–14 от облачных режимов (спека 33 §2.1).
 3. **Третья ветка развилки провайдера.** `AIProvider.onDevice` `[new]`
    (`rawValue = "onDevice"`, `title = "On-Device (GigaAM-v4)"`,
    `sfSymbol = "waveform.and.mic"`), каноническая модель
@@ -46,8 +58,19 @@
      (`.preservedExactWordingTranslationFailedFallback`).
    - `gemini` / `openAICompatible` — гибрид: аудио распознаётся локально и не
      покидает Mac, а LLM-cleanup, Edit Mode, перевод и `AppContextService`
-     идут через выбранный бэкенд по существующим `resolveLLMBaseURL` /
+     идут через выбранный бэкенд по той же логике `resolveLLMBaseURL` /
      `resolveLLMAPIKey`.
+   - **Изоляция LLM-ключа и URL** `[new]`: активный LLM-провайдер
+     вычисляет чистый `AIProvider.effectiveLLMProvider(onDeviceLLMBackend:) -> AIProvider?`
+     `[new]` (`.onDevice` + `none` → `nil`, гибрид → `llmProvider`, облако →
+     `self`), а чистые `AIProvider.resolveLLMBaseURL(provider: AIProvider?, …)` /
+     `resolveLLMAPIKey(provider: AIProvider?, …)` `[new]` возвращают `""` для `nil`
+     и `.onDevice`. В `none` `resolvedLLMBaseURL == ""` и `resolvedLLMAPIKey == ""`
+     даже при сохранённых `groq_api_key` / `api_base_url`: фолбэк на
+     `.openAICompatible` запрещён, так что старый ключ не уйдёт на Groq или
+     custom endpoint, даже если какой-то guard пропущен. Кнопка Context →
+     `Test` во вкладке Processing при `!hasLLMBackend` отключена и защищена
+     guard в `runTest()` (спеки 00 §4.14, 30 §6.5).
 4. **Маршрутизация по модели, а не только по провайдеру.**
    `GigaAMModelCatalog.handlesModel(_:)` `[new]` (trim + регистронезависимое
    сравнение с `"gigaam-v4-e2e-rnnt"`) включает локальный транспорт в
@@ -70,7 +93,10 @@
 7. **Память.** `actor GigaAMModelRuntime` `[new]` сериализует доступ к
    загруженным `MLModel`, прогревает их в фоне на старте записи и выгружает
    через `300` с простоя, при уходе с `.onDevice`, смене профиля и удалении
-   модели.
+   модели. Таймер простоя отменяется в начале `transcribe` (до долгого
+   прогона) и перепланируется после него `[new]`; `GigaAMModelManager`
+   защищает состояние поколением загрузки `downloadGeneration` и
+   сериализует `deleteModel()` с `startDownload()` `[new]` (спеки 10 §8.7, 22 §4a.5).
 8. **Граница платформы.** Решение — только macOS. Каталог `windows/` не
    меняется; parity-таблица Windows-версии этот режим не включает.
 
@@ -80,6 +106,10 @@
   ни контекст не покидают Mac. Единственная новая сетевая операция —
   скачивание весов с Hugging Face по нажатию пользователя (GET на
   зафиксированную ревизию, без пользовательских данных и телеметрии).
+- Локальный режим доступен только на macOS 15.0+ `[new]`; на macOS 13–14
+  приложение работает как раньше, с облачными провайдерами. Сохранённый
+  `ai_provider = "onDevice"` после переноса настроек на старую ОС даёт понятную
+  локальную ошибку без сетевых запросов.
 - Диск: ~483 МБ скачивания + скомпилированные `.mlmodelc`; на пике установки
   нужно ~1 ГБ, staging удаляется после компиляции. Память: модели держатся
   загруженными не дольше `300` с после последнего использования.
@@ -123,7 +153,7 @@
   §5.5, §9), `10-transcription.md` (§1, §1.1, §3, §3.3.1, §3.9, §7.2, §8),
   `11-postprocessing.md` (§11), `12-models-parsing.md` (§1.4),
   `22-storage.md` (§4a), `30-ui.md` (§6.0, §6.3–6.5, §7, §10),
-  `32-tests.md` (§1, §12b, §13), `33-build.md` (§1, §4); договор приёмки —
+  `32-tests.md` (§1, §12b, §13), `33-build.md` (§1, §2.1, §4); договор приёмки —
   `docs/specs/acceptance/OMF-1.md`.
 
 ## Новые сущности / New Entities
@@ -131,6 +161,10 @@
 | Сущность | Где | Статус |
 |---|---|---|
 | `AIProvider.onDevice`, `AIProvider.onDeviceBatchModel` | `Sources/AIProvider.swift` | `[new]` |
+| `AIProvider.effectiveLLMProvider(onDeviceLLMBackend:)`, `AIProvider.defaultLLMBaseURL`, `AIProvider.resolveLLMBaseURL(provider: AIProvider?, apiBaseURL:)`, `AIProvider.resolveLLMAPIKey(provider: AIProvider?, apiBaseURL:apiKey:transcriptionAPIKey:)` | `Sources/AIProvider.swift` | `[new]` |
+| `GigaAMModelCatalog.minimumMacOSMajorVersion`, `isRuntimeSupported(osMajorVersion:)`, `isRuntimeSupported`, `unsupportedRuntimeMessage`, `unsupportedRuntimeHint` | `Sources/GigaAMModelCatalog.swift` `[new]` | `[new]` |
+| `AppState.hasLLMBackend` | `Sources/AppState.swift` | `[new]` |
+| `GigaAMModelManager.downloadGeneration`, `GigaAMModelManager.isDeleting` (private) | `Sources/GigaAMModelManager.swift` `[new]` | `[new]` |
 | `enum OnDeviceLLMBackend` (`on_device_llm_backend`) | `Sources/AIProvider.swift` | `[new]` |
 | `enum GigaAMModelCatalog`, `struct GigaAMArtifactFile`, `enum GigaAMComputeMode` (`gigaam_compute_mode`) | `Sources/GigaAMModelCatalog.swift` `[new]` | `[new]` |
 | `enum GigaAMMelExtractor`, `struct GigaAMMelFeatures` | `Sources/GigaAMMelExtractor.swift` `[new]` | `[new]` |
