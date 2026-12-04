@@ -63,13 +63,26 @@ enum AIProviderTests {
     }
 
     private static func testGeminiSkipsLLMCleanup() {
-        TestSupport.expect(AIProvider.gemini.skipsLLMCleanup(geminiTranscriptionMode: .smart),
+        TestSupport.expect(AIProvider.gemini.skipsLLMCleanup(geminiTranscriptionMode: .smart,
+                                                           onDeviceLLMBackend: .none),
                            "Gemini smart mode must skip LLM cleanup")
-        TestSupport.expect(!AIProvider.gemini.skipsLLMCleanup(geminiTranscriptionMode: .verbatim),
+        TestSupport.expect(!AIProvider.gemini.skipsLLMCleanup(geminiTranscriptionMode: .verbatim,
+                                                            onDeviceLLMBackend: .none),
                            "Gemini verbatim mode must run OmniFlow's LLM cleanup")
-        TestSupport.expect(!AIProvider.openAICompatible.skipsLLMCleanup(geminiTranscriptionMode: .smart),
+        TestSupport.expect(!AIProvider.openAICompatible.skipsLLMCleanup(geminiTranscriptionMode: .smart,
+                                                                      onDeviceLLMBackend: .none),
                            "OpenAI-compatible must keep LLM cleanup")
-        TestSupport.expect(!AIProvider.openAICompatible.skipsLLMCleanup(geminiTranscriptionMode: .verbatim),
+        TestSupport.expect(!AIProvider.openAICompatible.skipsLLMCleanup(geminiTranscriptionMode: .verbatim,
+                                                                      onDeviceLLMBackend: .none),
                            "OpenAI-compatible ignores the Gemini mode")
+        TestSupport.expect(AIProvider.onDevice.skipsLLMCleanup(geminiTranscriptionMode: .smart,
+                                                             onDeviceLLMBackend: .none),
+                           "On-device without LLM backend must skip LLM cleanup")
+        TestSupport.expect(!AIProvider.onDevice.skipsLLMCleanup(geminiTranscriptionMode: .smart,
+                                                              onDeviceLLMBackend: .gemini),
+                           "On-device with Gemini backend must run LLM cleanup")
+        TestSupport.expect(!AIProvider.onDevice.skipsLLMCleanup(geminiTranscriptionMode: .smart,
+                                                              onDeviceLLMBackend: .openAICompatible),
+                           "On-device with OpenAI-compatible backend must run LLM cleanup")
     }
 }

@@ -34,7 +34,8 @@ public struct ModelConfiguration {
     public static let transcriptionModels = [
         "whisper-large-v3",
         "whisper-large-v3-turbo",
-        "gemini-3.5-transcribe"
+        "gemini-3.5-transcribe",
+        "gigaam-v4-e2e-rnnt"
     ]
 
     public static func config(for model: String) -> ModelConfig {

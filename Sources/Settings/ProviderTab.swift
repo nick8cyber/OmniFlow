@@ -19,7 +19,9 @@ struct AIProviderSettingsView: View {
                     InfoBanner(icon: "sparkles",
                                text: "No post-processing to configure in Smart mode. Gemini returns polished text directly — switch Transcription Mode to Verbatim below to clean transcripts with OmniFlow's own LLM pipeline instead.")
                 }
-                apiKeyCard
+                if appState.hasLLMBackend {
+                    apiKeyCard
+                }
                 ProviderSettingsFields()
             }
             .padding(20)
@@ -30,6 +32,10 @@ struct AIProviderSettingsView: View {
         }
         .onChange(of: appState.aiProvider) { _ in
             // Validation outcomes belong to the provider that produced them.
+            keyValidationSucceeded = false
+            keyValidationFailureMessage = nil
+        }
+        .onChange(of: appState.onDeviceLLMBackend) { _ in
             keyValidationSucceeded = false
             keyValidationFailureMessage = nil
         }
@@ -44,21 +50,25 @@ struct AIProviderSettingsView: View {
         }
     }
 
+    private var keyTargetProvider: AIProvider? {
+        appState.aiProvider.effectiveLLMProvider(onDeviceLLMBackend: appState.onDeviceLLMBackend)
+    }
+
     private var keyValidationBaseURL: String {
-        appState.aiProvider == .gemini
+        keyTargetProvider == .gemini
             ? AIProvider.geminiValidationBaseURL
             : (appState.apiBaseURL.isEmpty ? AppState.defaultAPIBaseURL : appState.apiBaseURL)
     }
 
     private var apiKeyCard: some View {
-        SettingsCard(title: appState.aiProvider == .gemini ? "Gemini API Key" : "Provider API Key",
+        SettingsCard(title: keyTargetProvider == .gemini ? "Gemini API Key" : "Provider API Key",
                      icon: "key.fill",
-                     subtitle: appState.aiProvider == .gemini
+                     subtitle: keyTargetProvider == .gemini
                          ? "One key for transcription, live streaming and context — aistudio.google.com"
                          : "Paste the API key of your OpenAI-compatible speech provider") {
             VStack(spacing: 10) {
                 HStack(spacing: 8) {
-                    SecureField(appState.aiProvider == .gemini ? "Paste your Gemini API key" : "Enter your Groq API key",
+                    SecureField(keyTargetProvider == .gemini ? "Paste your Gemini API key" : "Enter your Groq API key",
                                 text: $apiKeyInput)
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: NSFont.systemFontSize(for: .small), design: .monospaced))

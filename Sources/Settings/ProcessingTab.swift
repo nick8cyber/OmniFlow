@@ -12,9 +12,15 @@ struct ProcessingSettingsView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
-                if appState.aiProvider == .gemini && appState.geminiTranscriptionMode == .smart {
-                    InfoBanner(icon: "sparkles",
-                               text: "Gemini provider active in Smart mode. Cleanup is built into the transcription — switch Transcription Mode to Verbatim on the AI Provider tab to use OmniFlow's own cleanup.")
+                if appState.aiProvider.skipsLLMCleanup(geminiTranscriptionMode: appState.geminiTranscriptionMode,
+                                                       onDeviceLLMBackend: appState.onDeviceLLMBackend) {
+                    if appState.aiProvider == .onDevice {
+                        InfoBanner(icon: "waveform.and.mic",
+                                   text: "On-device mode: GigaAM-v4 adds punctuation and capitalization itself. Choose an LLM backend in AI Provider to enable cleanup, Edit Mode, translation and context.")
+                    } else {
+                        InfoBanner(icon: "sparkles",
+                                   text: "Gemini provider active in Smart mode. Cleanup is built into the transcription — switch Transcription Mode to Verbatim on the AI Provider tab to use OmniFlow's own cleanup.")
+                    }
                 } else {
                     CleanupCard()
                     SystemPromptCard()
@@ -205,8 +211,12 @@ private struct SystemPromptCard: View {
                         }
                     }
                 }
-                .disabled(testRunning || appState.apiKey.isEmpty || testInput.isEmpty)
-                if appState.apiKey.isEmpty {
+                .disabled(testRunning || !appState.hasLLMBackend || !hasResolvedLLMAPIKey || testInput.isEmpty)
+                if !appState.hasLLMBackend {
+                    Text("Choose an LLM backend in AI Provider to test the system prompt.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if !hasResolvedLLMAPIKey {
                     Label("API key required to test", systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
                         .foregroundColor(.orange)
@@ -258,14 +268,20 @@ private struct SystemPromptCard: View {
         }
     }
 
+    private var hasResolvedLLMAPIKey: Bool {
+        !appState.resolvedLLMAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     private func runTest() {
+        guard appState.hasLLMBackend else { return }
+        guard hasResolvedLLMAPIKey else { return }
         commit()
         testRunning = true
         testResult = nil
         testPrompt = nil
         testError = nil
         let service = PostProcessingService(
-            apiKey: appState.apiKey,
+            apiKey: appState.resolvedLLMAPIKey,
             baseURL: appState.resolvedLLMBaseURL,
             preferredModel: appState.postProcessingModel,
             preferredFallbackModel: appState.postProcessingFallbackModel,
@@ -398,7 +414,12 @@ private struct ContextPromptCard: View {
                         }
                     }
                 }
-                .disabled(testRunning || appState.apiKey.isEmpty)
+                .disabled(testRunning || !appState.hasLLMBackend || !hasResolvedLLMAPIKey)
+                if !appState.hasLLMBackend {
+                    Text("Context test is off in 100% on-device mode — no context is sent to the cloud. Choose an LLM backend in AI Provider to enable it.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 if let testError {
                     Label(testError, systemImage: "xmark.circle.fill")
                         .font(.caption)
@@ -446,7 +467,13 @@ private struct ContextPromptCard: View {
         }
     }
 
+    private var hasResolvedLLMAPIKey: Bool {
+        !appState.resolvedLLMAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     private func runTest() {
+        guard appState.hasLLMBackend else { return }
+        guard hasResolvedLLMAPIKey else { return }
         commit()
         testRunning = true
         testSummary = nil

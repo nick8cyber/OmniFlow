@@ -6,6 +6,7 @@ import Foundation
 enum AIProvider: String, CaseIterable, Identifiable {
     case gemini
     case openAICompatible
+    case onDevice
 
     var id: String { rawValue }
 
@@ -13,6 +14,7 @@ enum AIProvider: String, CaseIterable, Identifiable {
         switch self {
         case .gemini: return "Google Gemini"
         case .openAICompatible: return "Groq / OpenAI-compatible"
+        case .onDevice: return "On-Device (GigaAM-v4)"
         }
     }
 
@@ -22,6 +24,8 @@ enum AIProvider: String, CaseIterable, Identifiable {
             return "Transcription, live streaming and cleanup — one key for everything"
         case .openAICompatible:
             return "Whisper transcription plus a separate cleanup LLM"
+        case .onDevice:
+            return "Local Russian & English speech recognition on Mac — no API key required"
         }
     }
 
@@ -29,21 +33,78 @@ enum AIProvider: String, CaseIterable, Identifiable {
         switch self {
         case .gemini: return "sparkles"
         case .openAICompatible: return "cpu"
+        case .onDevice: return "waveform.and.mic"
         }
     }
 
     /// True when the pipeline must not call the LLM cleanup endpoint because
-    /// the transcription provider already returns final text. Gemini only
-    /// qualifies in smart mode — a verbatim transcript is literal speech that
-    /// OmniFlow's own cleanup then shapes (ADR-0010).
-    func skipsLLMCleanup(geminiTranscriptionMode: GeminiTranscriptionMode) -> Bool {
-        self == .gemini && geminiTranscriptionMode == .smart
+    /// the transcription provider already returns final text. Gemini qualifies
+    /// in smart mode (ADR-0010); on-device GigaAM-v4 E2E RNN-T qualifies when
+    /// no optional LLM backend is selected (ADR-0012).
+    func skipsLLMCleanup(geminiTranscriptionMode: GeminiTranscriptionMode,
+                         onDeviceLLMBackend: OnDeviceLLMBackend) -> Bool {
+        switch self {
+        case .gemini:
+            return geminiTranscriptionMode == .smart
+        case .openAICompatible:
+            return false
+        case .onDevice:
+            return onDeviceLLMBackend == .none
+        }
+    }
+
+    /// False only for 100% on-device mode (`.onDevice` with no LLM backend).
+    func hasLLMBackend(onDeviceLLMBackend: OnDeviceLLMBackend) -> Bool {
+        !(self == .onDevice && onDeviceLLMBackend == .none)
+    }
+
+    /// Active LLM provider for cleanup, Edit Mode, translation, and context.
+    /// Returns `nil` in 100% on-device mode (`.onDevice` + `.none`) so stored
+    /// cloud credentials and URLs never fall back to `.openAICompatible`.
+    func effectiveLLMProvider(onDeviceLLMBackend: OnDeviceLLMBackend) -> AIProvider? {
+        switch self {
+        case .onDevice:
+            return onDeviceLLMBackend.llmProvider
+        case .gemini, .openAICompatible:
+            return self
+        }
+    }
+
+    static let defaultLLMBaseURL = "https://api.groq.com/openai/v1"
+
+    /// Resolves the LLM base URL for the active LLM provider. Returns `""` when
+    /// no LLM provider is active (`nil` or `.onDevice`), even if a custom
+    /// `apiBaseURL` is stored.
+    static func resolveLLMBaseURL(provider: AIProvider?, apiBaseURL: String) -> String {
+        guard let provider, provider != .onDevice else { return "" }
+        let base = apiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if base.isEmpty, provider == .gemini {
+            return geminiValidationBaseURL
+        }
+        return base.isEmpty ? defaultLLMBaseURL : base
+    }
+
+    /// Resolves the LLM API key for the active LLM provider. Returns `""` when
+    /// no LLM provider is active (`nil` or `.onDevice`), even if cloud keys
+    /// remain stored from an earlier provider choice.
+    static func resolveLLMAPIKey(provider: AIProvider?,
+                                 apiBaseURL: String,
+                                 apiKey: String,
+                                 transcriptionAPIKey: String) -> String {
+        guard let provider, provider != .onDevice else { return "" }
+        if provider == .gemini,
+           apiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let transcriptionKey = transcriptionAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            return transcriptionKey.isEmpty ? apiKey : transcriptionKey
+        }
+        return apiKey
     }
 
     static let storageKey = "ai_provider"
     static let geminiBatchModel = "gemini-3.5-transcribe"
     static let geminiLiveModel = "gemini-3.5-transcribe-live"
     static let openAIBatchModel = "whisper-large-v3"
+    static let onDeviceBatchModel = GigaAMModelCatalog.modelID
 
     /// Google's OpenAI-compatible endpoint, used only for API key validation:
     /// the transcription itself routes through the native Gemini API, which
@@ -61,10 +122,12 @@ enum AIProvider: String, CaseIterable, Identifiable {
 
     /// First-run migration: an install without the stored key keeps whatever
     /// behaviour its transcription model implies (Gemini models already route
-    /// to the Gemini API).
+    /// to the Gemini API; GigaAM routes on-device).
     static func migrate(stored: String?, transcriptionModel: String) -> AIProvider {
         if stored == AIProvider.gemini.rawValue { return .gemini }
         if stored == AIProvider.openAICompatible.rawValue { return .openAICompatible }
+        if stored == AIProvider.onDevice.rawValue { return .onDevice }
+        if GigaAMModelCatalog.handlesModel(transcriptionModel) { return .onDevice }
         return transcriptionModel.lowercased().contains("gemini") ? .gemini : .openAICompatible
     }
 
@@ -73,11 +136,14 @@ enum AIProvider: String, CaseIterable, Identifiable {
     /// and vice versa).
     static func adjustedBatchModel(current: String, provider: AIProvider) -> String {
         let isGeminiModel = current.lowercased().contains("gemini")
+        let isGigaAMModel = GigaAMModelCatalog.handlesModel(current)
         switch provider {
         case .gemini:
             return isGeminiModel ? current : geminiBatchModel
         case .openAICompatible:
-            return isGeminiModel ? openAIBatchModel : current
+            return (isGeminiModel || isGigaAMModel) ? openAIBatchModel : current
+        case .onDevice:
+            return onDeviceBatchModel
         }
     }
 
@@ -92,6 +158,8 @@ enum AIProvider: String, CaseIterable, Identifiable {
                 ? current : geminiLLMModel
         case .openAICompatible:
             return isGeminiModel ? fallback : current
+        case .onDevice:
+            return current
         }
     }
 
@@ -105,6 +173,37 @@ enum AIProvider: String, CaseIterable, Identifiable {
             return isGeminiModel ? current : geminiLiveModel
         case .openAICompatible:
             return isGeminiModel ? "" : current
+        case .onDevice:
+            return ""
+        }
+    }
+}
+
+/// Optional LLM backend for on-device mode (ADR-0012): speech is always
+/// transcribed locally on Mac, while cleanup, Edit Mode, translation, and
+/// context inference are either disabled (`none`) or routed to a chosen cloud LLM.
+enum OnDeviceLLMBackend: String, CaseIterable, Identifiable {
+    case none
+    case gemini
+    case openAICompatible
+
+    static let storageKey = "on_device_llm_backend"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .none: return "None (100% on-device)"
+        case .gemini: return "Google Gemini"
+        case .openAICompatible: return "Groq / OpenAI-compatible"
+        }
+    }
+
+    var llmProvider: AIProvider? {
+        switch self {
+        case .none: return nil
+        case .gemini: return .gemini
+        case .openAICompatible: return .openAICompatible
         }
     }
 }
