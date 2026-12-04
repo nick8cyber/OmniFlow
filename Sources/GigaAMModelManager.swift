@@ -180,6 +180,15 @@ final class GigaAMModelManager: ObservableObject {
                 try Self.writeInstallReceipt(in: targetDirectory, artifacts: artifacts)
                 os_log(.info, log: modelManagerLog, "installed and compiled on-device model")
                 self.publishState(.ready, for: generation)
+                if self.isCurrentGeneration(generation),
+                   targetDirectory.standardizedFileURL == Self.defaultModelDirectory().standardizedFileURL {
+                    let mode = GigaAMComputeMode(
+                        rawValue: UserDefaults.standard.string(forKey: GigaAMComputeMode.storageKey) ?? ""
+                    ) ?? .cpuExact
+                    Task.detached(priority: .utility) {
+                        await GigaAMModelRuntime.shared.prewarmIfNeeded(computeMode: mode)
+                    }
+                }
             } catch is CancellationError {
                 self.publishState(.notInstalled, for: generation)
             } catch let error as DownloadTransportError {

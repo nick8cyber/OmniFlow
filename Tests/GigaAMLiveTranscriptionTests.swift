@@ -13,6 +13,8 @@ enum GigaAMLiveTranscriptionTests {
         testWindowRolloverOver30Seconds()
         testCooperativeCancellationAndCommitReturnsEmpty()
         testRuntimeTranscribeSamplesMissingModel()
+        testSilentRolloverDropsEntireSettledWindowWithoutDuplication()
+        testActiveRolloverWithEmptyPrefixClearsStaleInterim()
     }
 
     // MARK: - 1. Backend contracts & defaults
@@ -583,6 +585,209 @@ enum GigaAMLiveTranscriptionTests {
                 expect(false, "expected .localModelInvalid on macOS < 15, got \(error)")
             }
         }
+    }
+
+    // MARK: - 9. Silent rollover drops entire settled window without duplication (OMF-3)
+
+    private static func testSilentRolloverDropsEntireSettledWindowWithoutDuplication() {
+        let timing = GigaAMLiveTranscriptionService.TimingConfiguration(
+            pollInterval: 0.005,
+            minInitialSamples: 1_600,
+            minStepSamples: 1_600,
+            minCooldownSeconds: 0.005,
+            maxCooldownSeconds: 0.02,
+            silenceRMSThreshold: 0.002
+        )
+
+        // Part A: Settled speech window (> 480_000 after silence) must drop the entire
+        // accounted snapshot so the old speech tail is not re-decoded or duplicated.
+        let callCountsA = LockedBox<[Int]>([])
+        let emittedA = LockedBox<[String]>([])
+
+        let serviceA = GigaAMLiveTranscriptionService(
+            computeMode: .cpuExact,
+            timing: timing,
+            sampleTranscriber: { samples, _ in
+                callCountsA.withLock { $0.append(samples.count) }
+                var hasOldSpeech = false
+                var hasNewSpeech = false
+                for sample in samples {
+                    let magnitude = abs(sample)
+                    if magnitude > 0.55 {
+                        hasNewSpeech = true
+                    } else if magnitude > 0.25 {
+                        hasOldSpeech = true
+                    }
+                }
+                if hasOldSpeech && hasNewSpeech {
+                    return "old tail new speech"
+                } else if hasOldSpeech {
+                    return "first sentence old tail"
+                } else if hasNewSpeech {
+                    return "new speech"
+                }
+                return ""
+            }
+        )
+        serviceA.onPartialUpdate = { text in
+            emittedA.withLock { $0.append(text) }
+        }
+
+        do {
+            try serviceA.start()
+        } catch {
+            expect(false, "start() should not throw: \(error)")
+        }
+        defer { serviceA.cancel() }
+
+        // 472_000 samples with a silence valley around 416_000..<424_000 and speech
+        // continuing in 424_000..<472_000 (~26.5..29.5 s).
+        var initialSpeech = [Int16](repeating: 10_000, count: 472_000)
+        for i in 416_000..<424_000 {
+            initialSpeech[i] = 0
+        }
+        serviceA.appendPCM16(makePCM16Data(initialSpeech))
+        expect(waitUntil(timeout: 2.0) {
+            callCountsA.withLock { $0.count == 1 } &&
+                emittedA.withLock { $0.last == "first sentence old tail" }
+        }, "initial 29.5 s speech should decode and publish preview")
+
+        // Settling silence (6_400 samples -> total 478_400 <= 480_000): triggers the single
+        // settling pass and sets settledAfterSpeech = true.
+        serviceA.appendPCM16(makePCM16Data(repeating: 0, count: 6_400))
+        expect(waitUntil(timeout: 2.0) { callCountsA.withLock { $0.count == 2 } },
+               "first silent pause should trigger exactly one settling run")
+        pumpMainRunLoop(for: 0.05)
+
+        // Extended silence (8_000 samples -> total 486_400 > 480_000): silent rollover with
+        // 0 CoreML calls, dropping the entire settled snapshot.
+        serviceA.appendPCM16(makePCM16Data(repeating: 0, count: 8_000))
+        pumpMainRunLoop(for: 0.08)
+        expectEqual(callCountsA.withLock { $0.count }, 2,
+                    "silent rollover after settling must invoke 0 CoreML calls")
+
+        // New speech (3_200 samples at distinct amplitude ~0.61): transcriber must receive
+        // ONLY the 3_200 fresh samples, without the old 26.5..29.5 s speech tail.
+        serviceA.appendPCM16(makePCM16Data(repeating: 20_000, count: 3_200))
+        expect(waitUntil(timeout: 2.0) { callCountsA.withLock { $0.count == 3 } },
+               "new speech after silent rollover should wake sampleTranscriber")
+        expect(waitUntil(timeout: 2.0) {
+            emittedA.withLock { $0.count >= 2 }
+        }, "new speech after silent rollover should publish updated preview")
+
+        let countsA = callCountsA.withLock { $0 }
+        expectEqual(countsA[2], 3_200,
+                    "sampleTranscriber must receive only fresh samples after silent rollover (got \(countsA[2]))")
+        expectEqual(emittedA.withLock { $0.last }, "first sentence old tail new speech",
+                    "silent rollover must not duplicate old speech tail in overlay preview")
+
+        // Part B: Pure silence from recording start (> 480_000 samples, !hasSeenSpeech)
+        // must also drop the entire silent snapshot with 0 CoreML calls.
+        let callCountsB = LockedBox<[Int]>([])
+        let serviceB = GigaAMLiveTranscriptionService(
+            computeMode: .cpuExact,
+            timing: timing,
+            sampleTranscriber: { samples, _ in
+                callCountsB.withLock { $0.append(samples.count) }
+                return "after pure silence"
+            }
+        )
+        do {
+            try serviceB.start()
+        } catch {
+            expect(false, "start() should not throw: \(error)")
+        }
+        defer { serviceB.cancel() }
+
+        serviceB.appendPCM16(makePCM16Data(repeating: 0, count: 490_000))
+        pumpMainRunLoop(for: 0.08)
+        expectEqual(callCountsB.withLock { $0.count }, 0,
+                    "pure silence > 30 s must execute 0 CoreML calls")
+
+        serviceB.appendPCM16(makePCM16Data(repeating: 12_000, count: 3_200))
+        expect(waitUntil(timeout: 2.0) { callCountsB.withLock { $0.count == 1 } },
+               "first speech after pure-silence rollover should invoke sampleTranscriber")
+        expectEqual(callCountsB.withLock { $0[0] }, 3_200,
+                    "pure-silence rollover must drop the entire silent window before new speech")
+    }
+
+    // MARK: - 10. Active rollover with empty prefix clears stale interim (OMF-3)
+
+    private static func testActiveRolloverWithEmptyPrefixClearsStaleInterim() {
+        let callCounts = LockedBox<[Int]>([])
+        let emitted = LockedBox<[String]>([])
+
+        let timing = GigaAMLiveTranscriptionService.TimingConfiguration(
+            pollInterval: 0.005,
+            minInitialSamples: 1_600,
+            minStepSamples: 1_600,
+            minCooldownSeconds: 0.005,
+            maxCooldownSeconds: 0.02,
+            silenceRMSThreshold: 0.002
+        )
+
+        let service = GigaAMLiveTranscriptionService(
+            computeMode: .cpuExact,
+            timing: timing,
+            sampleTranscriber: { samples, _ in
+                callCounts.withLock { $0.append(samples.count) }
+                var hasExtendedSpeech = false
+                var hasTailSpeech = false
+                for sample in samples {
+                    let magnitude = abs(sample)
+                    if magnitude > 0.55 {
+                        hasExtendedSpeech = true
+                    } else if magnitude > 0.25 {
+                        hasTailSpeech = true
+                    }
+                }
+                if hasTailSpeech && hasExtendedSpeech {
+                    return "tail speech continued"
+                } else if hasTailSpeech {
+                    return "tail speech"
+                }
+                return ""
+            }
+        )
+        service.onPartialUpdate = { text in
+            emitted.withLock { $0.append(text) }
+        }
+
+        do {
+            try service.start()
+        } catch {
+            expect(false, "start() should not throw: \(error)")
+        }
+        defer { service.cancel() }
+
+        // ~29 s (464_000 samples <= 480_000): silent prefix 0..<430_000 + speech 430_000..<464_000.
+        // Produces interim "tail speech" stored in accumulator.currentSegment.
+        var initialWindow = [Int16](repeating: 0, count: 464_000)
+        for i in 430_000..<464_000 {
+            initialWindow[i] = 10_000
+        }
+        service.appendPCM16(makePCM16Data(initialWindow))
+        expect(waitUntil(timeout: 2.0) {
+            callCounts.withLock { $0.count == 1 } &&
+                emitted.withLock { $0.last == "tail speech" }
+        }, "initial ~29 s window should publish interim \"tail speech\"")
+
+        // Additional 24_000 speech samples push total to 488_000 (> 480_000) and trigger active
+        // rollover: prefix 0..<cut (all silence) decodes to "", remainder decodes to "tail speech".
+        service.appendPCM16(makePCM16Data(repeating: 10_000, count: 24_000))
+        expect(waitUntil(timeout: 2.0) { callCounts.withLock { $0.count == 3 } },
+               "active rollover should decode both empty prefix and remainder")
+        pumpMainRunLoop(for: 0.05)
+
+        let updatesAfterRollover = emitted.withLock { $0 }
+        expectEqual(updatesAfterRollover, ["tail speech"],
+                    "empty prefix during active rollover must clear stale interim instead of duplicating it")
+
+        // Confirm committedSegments is actually empty by feeding one more speech chunk.
+        service.appendPCM16(makePCM16Data(repeating: 20_000, count: 3_200))
+        expect(waitUntil(timeout: 2.0) {
+            emitted.withLock { $0.last == "tail speech continued" }
+        }, "subsequent interim must not be prefixed by a duplicated stale segment")
     }
 
     // MARK: - Helpers

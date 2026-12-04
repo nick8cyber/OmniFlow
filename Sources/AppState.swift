@@ -374,7 +374,17 @@ final class AppState: ObservableObject, @unchecked Sendable {
                 if let service = realtimeService, !service.providesFinalTranscript {
                     tearDownRealtimeService()
                 }
-                Task { await GigaAMModelRuntime.shared.unload() }
+                let mode = gigaAMComputeMode
+                let shouldPrewarm = GigaAMModelCatalog.isRuntimeSupported
+                    && (aiProvider == .onDevice || GigaAMModelCatalog.handlesModel(transcriptionModel))
+                    && gigaAMModelManager.state == .ready
+                    && !gigaAMModelManager.isDeleting
+                Task.detached(priority: .utility) {
+                    await GigaAMModelRuntime.shared.unload()
+                    if shouldPrewarm {
+                        await GigaAMModelRuntime.shared.prewarmIfNeeded(computeMode: mode)
+                    }
+                }
             }
         }
     }
@@ -750,6 +760,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
         if aiProvider == .gemini, realtimeStreamingModel.isEmpty {
             realtimeStreamingModel = AIProvider.geminiLiveModel
         }
+        transcriptionModel = AIProvider.adjustedBatchModel(current: transcriptionModel, provider: aiProvider)
         let launchLLMProvider: AIProvider = (aiProvider == .onDevice)
             ? (onDeviceLLMBackend.llmProvider ?? .onDevice)
             : aiProvider
@@ -787,6 +798,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
             self?.refreshAvailableMicrophones()
         }
         audioDeviceObservers = [connectedObserver, disconnectedObserver]
+        prewarmLocalModelIfNeeded()
     }
 
     deinit {
@@ -1384,13 +1396,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
         }
 
         startRealtimeStreamingIfEnabled()
-        if GigaAMModelCatalog.handlesModel(transcriptionModel),
-           gigaAMModelManager.state == .ready {
-            let computeMode = gigaAMComputeMode
-            Task.detached(priority: .utility) {
-                await GigaAMModelRuntime.shared.prewarmIfNeeded(computeMode: computeMode)
-            }
-        }
+        prewarmLocalModelIfNeeded()
 
         let deviceUID = selectedMicrophoneID
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -2248,6 +2254,9 @@ final class AppState: ObservableObject, @unchecked Sendable {
             Task { await GigaAMModelRuntime.shared.unload() }
         }
         transcriptionModel = AIProvider.adjustedBatchModel(current: transcriptionModel, provider: provider)
+        if provider == .onDevice {
+            prewarmLocalModelIfNeeded()
+        }
         realtimeStreamingModel = AIProvider.adjustedLiveModel(current: realtimeStreamingModel, provider: provider)
         let llmProvider: AIProvider = (provider == .onDevice)
             ? (onDeviceLLMBackend.llmProvider ?? .onDevice)
@@ -2293,6 +2302,19 @@ final class AppState: ObservableObject, @unchecked Sendable {
     }
 
     // MARK: Realtime streaming
+
+    private func prewarmLocalModelIfNeeded() {
+        guard GigaAMModelCatalog.isRuntimeSupported,
+              aiProvider == .onDevice || GigaAMModelCatalog.handlesModel(transcriptionModel),
+              gigaAMModelManager.state == .ready,
+              !gigaAMModelManager.isDeleting else {
+            return
+        }
+        let mode = gigaAMComputeMode
+        Task.detached(priority: .utility) {
+            await GigaAMModelRuntime.shared.prewarmIfNeeded(computeMode: mode)
+        }
+    }
 
     private func startRealtimeStreamingIfEnabled() {
         // On-device GigaAM-v4 is checked first (before `realtimeStreamingEnabled`):

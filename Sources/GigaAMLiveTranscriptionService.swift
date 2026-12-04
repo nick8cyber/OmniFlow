@@ -171,19 +171,11 @@ final class GigaAMLiveTranscriptionService: RealtimeTranscriptBackend, @unchecke
                     // Enforce the 30-second window bound even across long silent pauses
                     // without invoking CoreML on silence.
                     if state.samples.count > GigaAMModelCatalog.maxWindowSamples {
-                        var currentSamples = state.samples
-                        while currentSamples.count > GigaAMModelCatalog.maxWindowSamples {
-                            if Task.isCancelled || isCurrentlyStopped() { return }
-                            guard let firstRange = GigaAMMelExtractor.chunkRanges(for: currentSamples).first,
-                                  firstRange.upperBound > 0 else {
-                                break
-                            }
-                            let cut = firstRange.upperBound
+                        if settledAfterSpeech {
                             accumulator.endSegment()
-                            let afterTrim = consumePrefixFromActiveWindow(cut)
-                            if afterTrim.stopped { return }
-                            currentSamples = afterTrim.remaining
                         }
+                        let afterTrim = consumePrefixFromActiveWindow(state.samples.count)
+                        if afterTrim.stopped { return }
                     }
                     lastProcessedTotalSamples = state.totalReceived
                     await sleepSeconds(timing.pollInterval)
@@ -215,12 +207,10 @@ final class GigaAMLiveTranscriptionService: RealtimeTranscriptBackend, @unchecke
                     try Task.checkCancellation()
                     if isCurrentlyStopped() { return }
 
+                    accumulator.feedFinal(prefixText)
+                    accumulator.endSegment()
                     if !prefixText.isEmpty {
-                        accumulator.feedFinal(prefixText)
-                        accumulator.endSegment()
                         publishIfNeeded(accumulator.current(), lastEmittedText: &lastEmittedText)
-                    } else {
-                        accumulator.endSegment()
                     }
 
                     let afterTrim = consumePrefixFromActiveWindow(cut)
