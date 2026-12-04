@@ -281,10 +281,10 @@ extension Notification.Name {
 | `soundVolume` | Float | UserDefaults |
 | `voiceMacros` | `[VoiceMacro]` | JSON-encode в UserDefaults + `precomputeMacros()` |
 | `launchAtLogin` | Bool | `setLaunchAtLogin` → `SMAppService.mainApp.register()/unregister()`; при ошибке — откат к фактическому статусу |
-| `aiProvider` | `AIProvider` | UserDefaults `ai_provider`; смена только через `setAIProvider(_:)` (согласование моделей; уход с `.onDevice` `[new]` → `GigaAMModelRuntime.shared.unload()` `[new]`) |
+| `aiProvider` | `AIProvider` | UserDefaults `ai_provider`; смена только через `setAIProvider(_:)` (согласование моделей; уход с `.onDevice` `[new]` → `GigaAMModelRuntime.shared.unload()` `[new]`; переход на `.onDevice` после `transcriptionModel = AIProvider.adjustedBatchModel(...)` → `prewarmLocalModelIfNeeded()` `[new]`) |
 | `geminiTranscriptionMode` | `GeminiTranscriptionMode` | UserDefaults `gemini_transcription_mode` |
 | `onDeviceLLMBackend` `[new]` | `OnDeviceLLMBackend` `[new]` | UserDefaults `on_device_llm_backend`; при `aiProvider == .onDevice` — согласование LLM-моделей через `AIProvider.adjustedLLMModel(current:provider:fallback:)` с `provider = onDeviceLLMBackend.llmProvider` `[new]` (при `none` модели не трогаются), `rebuildContextService()`, `refreshAvailableModels()` |
-| `gigaAMComputeMode` `[new]` | `GigaAMComputeMode` `[new]` | UserDefaults `gigaam_compute_mode`; `GigaAMModelRuntime.shared.unload()` `[new]` (следующий прогрев загрузит модели с новыми `MLComputeUnits`) |
+| `gigaAMComputeMode` `[new]` | `GigaAMComputeMode` `[new]` | UserDefaults `gigaam_compute_mode`; при `oldValue != gigaAMComputeMode`: если активен превью-бэкенд (`!providesFinalTranscript`), вызывает `tearDownRealtimeService()`, затем внутри одной последовательной `Task.detached(priority: .utility)` сначала `await GigaAMModelRuntime.shared.unload()` `[new]`, а затем (если `GigaAMModelCatalog.isRuntimeSupported`, `aiProvider == .onDevice || GigaAMModelCatalog.handlesModel(transcriptionModel)`, `gigaAMModelManager.state == .ready` и `!gigaAMModelManager.isDeleting`) сразу `await GigaAMModelRuntime.shared.prewarmIfNeeded(computeMode: mode)` `[new]` |
 | `onDeviceLivePreviewEnabled` `[new]` | Bool | UserDefaults `on_device_live_preview_enabled` (дефолт `AppSettingsDefaults.onDeviceLivePreviewEnabled` = `true` `[new]`); при выключении (`false`) во время записи, если активен сервис с `!providesFinalTranscript`, останавливает превью: `onPCM16Samples = nil`, `audioRecorder.setPCM16SampleRate(AudioRecorder.realtimeSampleRate)`, `service.cancel()`, `realtimeService = nil`, `overlayManager.updateInterimTranscript("")` |
 
 **Runtime-состояние (без persist):**
@@ -518,13 +518,15 @@ private enum SessionIntent {
      иначе `overlayManager.showRecording(...)`; `playAlertSound(named: "Tink")`;
    - `audioRecorder.onRecordingFailure` (main): `handleRecordingFailure(error)`;
    - `startRealtimeStreamingIfEnabled()` (§3.3);
-   - **прогрев локальной модели** `[new]`: если
-     `GigaAMModelCatalog.handlesModel(transcriptionModel)` `[new]` и
-     `gigaAMModelManager.state == .ready` `[new]` —
-     `Task.detached(priority: .utility) { await GigaAMModelRuntime.shared.prewarmIfNeeded(computeMode: gigaAMComputeMode) }`
-     (`[new]`, не ждётся и не блокирует старт записи; ошибка прогрева
-     только логируется статичным сообщением — при транскрипции модель
-     загружается снова и ошибка уходит в обычный путь §2.10);
+   - **прогрев локальной модели** `[new]`: вызов `prewarmLocalModelIfNeeded()` `[new]`
+     (единый приватный хелпер `AppState`: проверяет
+     `GigaAMModelCatalog.isRuntimeSupported`,
+     `aiProvider == .onDevice || GigaAMModelCatalog.handlesModel(transcriptionModel)`,
+     `gigaAMModelManager.state == .ready` и `!gigaAMModelManager.isDeleting`, затем
+     запускает `Task.detached(priority: .utility) { await GigaAMModelRuntime.shared.prewarmIfNeeded(computeMode: mode) }`;
+     не ждётся и не блокирует старт записи; ошибка прогрева только логируется
+     статичным сообщением — при транскрипции модель загружается снова и ошибка
+     уходит в обычный путь §2.10);
    - `DispatchQueue.global(qos: .userInitiated).async`: `try audioRecorder.startRecording(deviceUID: selectedMicrophoneID)`
      (рекордер сам выбирает устройство, дефолт-фолбэк, логи); при успехе (main, guard
      `isRecording && activeRecordingTriggerMode != nil`): `startContextCapture()` и
@@ -1275,27 +1277,51 @@ Paste Again внутри окна восстановления совпадал�
 `on_device_live_preview_enabled` `[new]` (`Bool`, дефолт `true` через
 `AppSettingsDefaults.onDeviceLivePreviewEnabled` `[new]`, ADR-0013).
 
-**Маршрутизация.** `setAIProvider(.onDevice)` ставит
-`transcriptionModel = AIProvider.onDeviceBatchModel` (`"gigaam-v4-e2e-rnnt"`) `[new]`
-через `adjustedBatchModel`, `realtimeStreamingModel = ""` через
+**Маршрутизация и нормализация на старте.** В блоке миграции `AppState.init()`
+выполняется нормализация батчевой модели
+`transcriptionModel = AIProvider.adjustedBatchModel(current: transcriptionModel, provider: aiProvider)`
+(до фонового прогрева `prewarmLocalModelIfNeeded()` `[new]`). `setAIProvider(.onDevice)`
+ставит `transcriptionModel = AIProvider.onDeviceBatchModel` (`"gigaam-v4-e2e-rnnt"`)
+`[new]` через `adjustedBatchModel`, `realtimeStreamingModel = ""` через
 `adjustedLiveModel`; LLM-модели согласуются с `onDeviceLLMBackend.llmProvider`
-`[new]` (`none` → модели не трогаются). Локальный транспорт включается
+`[new]` (`none` → модели не трогаются); после нормализации `transcriptionModel`
+вызывается `prewarmLocalModelIfNeeded()` `[new]`. Локальный транспорт включается
 по модели (`GigaAMModelCatalog.handlesModel(transcriptionModel)` `[new]`) в любом
 режиме провайдера.
 
 **Жизненный цикл моделей** (`actor GigaAMModelRuntime` `[new]`, `static let shared`):
 
-- прогрев — в `beginRecording(triggerMode:startRequestedAt:)` сразу после
-  `startRealtimeStreamingIfEnabled()` (§2.7, п. 6): фоновый
-  `prewarmIfNeeded(computeMode:)` `[new]`, если модель установлена
-  (`gigaAMModelManager.state == .ready`);
+- единый хелпер фонового прогрева `private func prewarmLocalModelIfNeeded()` `[new]`
+  в `AppState`: проверяет `GigaAMModelCatalog.isRuntimeSupported`,
+  `aiProvider == .onDevice || GigaAMModelCatalog.handlesModel(transcriptionModel)`,
+  `gigaAMModelManager.state == .ready`, `!gigaAMModelManager.isDeleting` и запускает
+  `Task.detached(priority: .utility) { await GigaAMModelRuntime.shared.prewarmIfNeeded(computeMode: mode) }`;
+  вызывается:
+  1. в конце `AppState.init()` (после нормализации `transcriptionModel`);
+  2. в `setAIProvider(_:)` при переходе на `.onDevice` (после
+     `transcriptionModel = AIProvider.adjustedBatchModel(...)`);
+  3. в `beginRecording(triggerMode:startRequestedAt:)` сразу после
+     `startRealtimeStreamingIfEnabled()` (§2.7, п. 6);
+- смена профиля `gigaAMComputeMode.didSet` при `oldValue != gigaAMComputeMode`:
+  сначала останавливает активное превью (`!providesFinalTranscript`), затем внутри
+  одной последовательной `Task.detached(priority: .utility)` выполняет
+  `await GigaAMModelRuntime.shared.unload()`, а сразу после этого (если
+  `isRuntimeSupported`, активен локальный провайдер/модель, `.ready` и
+  `!isDeleting`) — `await GigaAMModelRuntime.shared.prewarmIfNeeded(computeMode: mode)`;
+- после установки весов в `GigaAMModelManager.startDownload()` сразу за
+  `publishState(.ready, for: generation)` при совпадении
+  `targetDirectory.standardizedFileURL == Self.defaultModelDirectory().standardizedFileURL`
+  читается `GigaAMComputeMode` из `UserDefaults.standard` (ключ
+  `GigaAMComputeMode.storageKey`, fallback `.cpuExact`) и запускается фоновый
+  `Task.detached(priority: .utility) { await GigaAMModelRuntime.shared.prewarmIfNeeded(computeMode: mode) }`
+  (спека 22 §4a.3);
 - авто-выгрузка — через `GigaAMModelCatalog.idleUnloadSeconds = 300` c `[new]`
   после последнего прогрева или инференса; таймер отменяется в НАЧАЛЕ
   `transcribe` / `prewarmIfNeeded` (до долгого прогона) и перепланируется после
   завершения, устаревший таймер (другое поколение) модели не выгружает
   (спека 10 §8.7) `[new]`;
 - немедленная выгрузка `unload()` `[new]` — при `setAIProvider(_:)` с `.onDevice`
-  на другой провайдер, при смене `gigaAMComputeMode` и в
+  на другой провайдер, перед перепрогревом при смене `gigaAMComputeMode` и в
   `GigaAMModelManager.deleteModel()` `[new]`.
 
 **Поведение по бэкенду** (`hasLLM = aiProvider.hasLLMBackend(onDeviceLLMBackend:)` `[new]`):
@@ -1387,12 +1413,17 @@ Paste Again внутри окна восстановления совпадал�
 13. Звуки: Tink/Pop/Basso с учетом `alertSoundsEnabled` и `soundVolume`.
 14. Меню-бар иконка: `record.circle` / `ellipsis.circle` / `waveform` (+checkmark
     VocabularyNotificationManager, dev-stamp `StampedMenuBarIcon`).
-15. Локальный провайдер `onDevice` `[new]` (§4.14, ADR-0012): ключи
-    `on_device_llm_backend` / `gigaam_compute_mode` `[new]`; прогрев на старте
-    записи, выгрузка после 300 c простоя; при `.none` — ни одного сетевого
-    запроса (контекст, `/models`, Edit Mode, перевод, realtime); Edit Mode отказывает
-    на старте до записи (§2.6); локальные ошибки и локальный таймаут не
-    подменяются на `"No internet — check connection"` (§2.10).
+15. Локальный провайдер `onDevice` `[new]` (§4.14, ADR-0012 / ADR-0013): ключи
+    `on_device_llm_backend` / `gigaam_compute_mode` `[new]`; нормализация
+    `transcriptionModel = AIProvider.adjustedBatchModel(current: transcriptionModel, provider: aiProvider)`
+    в `AppState.init()`; фоновый прогрев `prewarmLocalModelIfNeeded()` `[new]` на
+    старте `AppState.init()`, при переходе на `.onDevice`, в `beginRecording()`,
+    последовательный `unload() → prewarmIfNeeded` при смене `gigaAMComputeMode` и
+    прогрев после `.ready` в `GigaAMModelManager.startDownload()`; выгрузка после
+    300 c простоя; при `.none` — ни одного сетевого запроса (контекст, `/models`,
+    Edit Mode, перевод, realtime); Edit Mode отказывает на старте до записи
+    (§2.6); локальные ошибки и локальный таймаут не подменяются на
+    `"No internet — check connection"` (§2.10).
 16. `[new]` При `.onDevice` + `.none` `resolvedLLMBaseURL == ""` и
     `resolvedLLMAPIKey == ""` через `AIProvider.effectiveLLMProvider(onDeviceLLMBackend:)`
     (без фолбэка на `.openAICompatible`); Context → `Test` недоступен и защищён
@@ -1436,6 +1467,7 @@ Paste Again внутри окна восстановления совпадал�
 | `TranscriptionError.localModelNotInstalled` / `.localModelInvalid(String)` / `.localInferenceFailed(String)`, `TranscriptionError.isLocalModelError` `[new]` | §2.10 |
 | `TranscriptionService.timeoutError(forModel:timeoutSeconds:)` `[new]` | §2.10 |
 | `AppState.rejectCommandModeLLMBackendRequirement(triggerMode:)` (private) `[new]` | §2.6, §2.7, §4.14 |
+| `AppState.prewarmLocalModelIfNeeded()` (private) `[new]` | §2.3, §2.7, §4.14 |
 | параметр `gigaAMComputeMode` у `TranscriptionService.init` `[new]` | §2.8 |
 | `AppState.onDeviceLLMBackend`, `AppState.gigaAMComputeMode`, `AppState.gigaAMModelManager` `[new]` | §2.3 |
 | параметр `hasLLMBackend` у `AppState.sessionNeedsLLMContext` `[new]` | §4.14 |

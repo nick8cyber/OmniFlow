@@ -354,7 +354,14 @@ Dev-сборка получает собственную копию за счё�
    }
    ```
    (`artifacts` — все 11 записей в порядке §4a.2).
-7. Удаление `.staging-<uuid>` вместе с исходными `.mlpackage`; `state = .ready`.
+7. Удаление `.staging-<uuid>` вместе с исходными `.mlpackage`; `self.publishState(.ready, for: generation)`.
+   Сразу после `self.publishState(.ready, for: generation)`: если
+   `targetDirectory.standardizedFileURL == Self.defaultModelDirectory().standardizedFileURL`,
+   читается текущий `GigaAMComputeMode` из `UserDefaults.standard` (ключ
+   `GigaAMComputeMode.storageKey`, fallback `.cpuExact`) и запускается фоновый
+   прогрев `Task.detached(priority: .utility) { await GigaAMModelRuntime.shared.prewarmIfNeeded(computeMode: mode) }`
+   (не блокирует публикацию `.ready`; для нестандартных тестовых каталогов не
+   запускается).
 
 ### 4a.4 Состояние, отмена, удаление `[new]`
 
@@ -406,7 +413,7 @@ Dev-сборка получает собственную копию за счё�
 - [ ] Лимит 20 записей, trim по `timestamp` desc, вытесненные WAV удаляются с диска; аудио в `<AppSupport>/<AppName>/audio/<UUID>.wav`.
 - [ ] Экспорт: NSSavePanel (`omniflow-case-<ISO с заменой:>-.zip`), ZIP из case.json + screenshot.jpg/png + WAV; case.json — схема из 3.3; сборка `/usr/bin/zip -r` через Process, код возврата → `.zipFailed`; replace/move на место назначения.
 - [ ] `is-recording`: путь `<AppSupport>/<AppName>/is-recording`, содержимое — Unix timestamp старта, запись/снятие на serial-очереди, ошибки глушатся.
-- [ ] `[new]` GigaAM-v4: каталог `<Application Support>/<AppName>/Models/gigaam-v4-e2e-rnnt/`; 11 файлов §4a.2 (`483_142_745` B) в `.staging-<uuid>`; размер + SHA-256 всех файлов строго до `MLModel.compileModel(at:)`; `Compiled/*.mlmodelc` + `tokens.json` + `model_info.json` + `install_receipt.json`; staging и исходные `.mlpackage` удаляются; `deleteModel()` выгружает runtime и стирает каталог.
+- [ ] `[new]` GigaAM-v4: каталог `<Application Support>/<AppName>/Models/gigaam-v4-e2e-rnnt/`; 11 файлов §4a.2 (`483_142_745` B) в `.staging-<uuid>`; размер + SHA-256 всех файлов строго до `MLModel.compileModel(at:)`; `Compiled/*.mlmodelc` + `tokens.json` + `model_info.json` + `install_receipt.json`; staging и исходные `.mlpackage` удаляются; сразу после `publishState(.ready, for: generation)` при совпадении `targetDirectory.standardizedFileURL == Self.defaultModelDirectory().standardizedFileURL` запускается фоновый `Task.detached(priority: .utility) { await GigaAMModelRuntime.shared.prewarmIfNeeded(computeMode: mode) }` с режимом из `UserDefaults.standard` (`GigaAMComputeMode.storageKey`, fallback `.cpuExact`); `deleteModel()` выгружает runtime и стирает каталог.
 - [ ] `[new]` `startDownload()` на macOS < 15 (`GigaAMModelCatalog.isRuntimeSupported == false`) → сразу `.failed("On-device GigaAM-v4 requires macOS 15 or newer.")` без сети и компиляции.
 - [ ] `[new]` `downloadGeneration`: финальное состояние и очистка задачи — только при совпадении поколения; `deleteModel()` и `startDownload()` сериализованы через `@Published private(set) var isDeleting` (`guard !isDeleting else { return }` в начале `deleteModel()`; кнопки `Download`/`Delete` неактивны во время удаления, §4a.5).
 
@@ -420,7 +427,7 @@ Dev-сборка получает собственную копию за счё�
 | `enum GigaAMModelState` (`notInstalled`, `downloading(progress:)`, `verifying`, `compiling`, `ready`, `failed(String)`) `[new]` | §4a.3, §4a.4 |
 | `GigaAMModelCatalog.artifacts` / `totalByteCount` / `revision`, `struct GigaAMArtifactFile` `[new]` | §4a.2 |
 | `GigaAMTokenizer(contentsOf:)` `[new]` | §4a.3 |
-| `GigaAMModelRuntime.shared.unload()` `[new]` | §4a.4 |
+| `GigaAMModelRuntime.shared.unload()`, фоновый `prewarmIfNeeded(computeMode:)` в `startDownload()` после `.ready` `[new]` | §4a.3, §4a.4 |
 | `GigaAMModelCatalog.isRuntimeSupported`, `GigaAMModelCatalog.unsupportedRuntimeMessage` (проверка macOS 15.0+ в `startDownload()`) `[new]` | §4a.3 |
 | `GigaAMModelManager.downloadGeneration` (private), `@Published private(set) var GigaAMModelManager.isDeleting: Bool` `[new]` | §4a.3, §4a.4, §4a.5 |
 | `TranscriptionError.localModelInvalid(String)` `[new]` | §4a.3 |

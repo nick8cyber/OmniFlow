@@ -751,7 +751,7 @@ Mel front-end (`GigaAMMelExtractor`, спека 10 §8.3):
 ## 12c. GigaAMLiveTranscriptionTests (спека 10 §2, §8.7–8.8, ADR-0013) `[new]`
 
 Файл `Tests/GigaAMLiveTranscriptionTests.swift` `[new]`,
-`enum GigaAMLiveTranscriptionTests` `[new]`; `run()` вызывает 8 детерминированных
+`enum GigaAMLiveTranscriptionTests` `[new]`; `run()` вызывает **10** детерминированных
 тестов **без сети и без 483 МБ весов**, используя инъекцию
 `GigaAMLiveTranscriptionService.SampleTranscriber` `[new]` и ускоренный
 `TimingConfiguration` `[new]` (малые `pollInterval` и cooldown, чтобы прогон
@@ -803,6 +803,26 @@ Mel front-end (`GigaAMMelExtractor`, спека 10 §8.3):
    на поддерживаемой ОС (macOS 15+) бросает `TranscriptionError.localModelNotInstalled`
    без падения (на macOS < 15 — `TranscriptionError.localModelInvalid` с
    `GigaAMModelCatalog.unsupportedRuntimeMessage`).
+9. **testSilentRolloverDropsEntireSettledWindowWithoutDuplication** `[new]` —
+   регрессия дублирования слов на тихом rollover (`> 480_000` сэмплов после речи):
+   после речевого фрагмента и завершающего прогона (`settledAfterSpeech == true`,
+   результат лежит в `accumulator.currentSegment`) длинная тишина
+   (`> 480_000` сэмплов) сбрасывает весь учтённый снимок окна целиком через
+   `consumePrefixFromActiveWindow(state.samples.count)` с одним
+   `accumulator.endSegment()` и **0** вызовами `SampleTranscriber`; при последующей
+   новой речи `SampleTranscriber` получает только новые сэмплы (без остатка
+   прежнего речевого хвоста), а опубликованный текст склеивает прежний и новый
+   сегменты ровно один раз без повтора слов (отдельно чистая тишина с начала
+   записи `> 480_000` сэмплов также сбрасывается целиком без вызовов CoreML).
+10. **testActiveRolloverWithEmptyPrefixClearsStaleInterim** `[new]` —
+    регрессия застревания устаревшего `currentSegment` при активном rollover с
+    пустым текстом префикса: когда в `accumulator.currentSegment` уже лежит
+    прежний interim-текст, а при переполнении `> 480_000` сэмплов декодирование
+    отрезанного префикса `0..<cut` возвращает пустую строку `""`, сервис
+    безусловно вызывает `accumulator.feedFinal("")` перед `accumulator.endSegment()`,
+    очищая старый `currentSegment` вместо его фиксации в коммитнутой истории, и
+    после декодирования остатка `workingSamples` старый interim-текст не
+    дублируется в опубликованном превью.
 
 ---
 
@@ -855,7 +875,7 @@ Mel front-end (`GigaAMMelExtractor`, спека 10 §8.3):
 - [ ] PasteboardPolicy: 4 теста §12a — маркеры Universal Clipboard, пропуск snapshot для remote и при отключённом preserveClipboard, фильтрация lazy file promises, 4 transient-маркера (§12a)
 - [ ] AIProvider: миграция по модели, batch/live-подстройка при смене провайдера, skipsLLMCleanup по режиму smart/verbatim (§8d)
 - [ ] `[new]` GigaAM: 18 тестов §12b — mel (`32_000 → 199`, `480_000 → 2999`, `< 320 → 0`, `[1, 64, 2999]`, Hann, 64 HTK, `ln(clamp)`), silence-valley chunking, токенайзер, жадный RNN-T на моке (blank / multi-symbol / кап 10 / strides), манифест 11 файлов `483_142_745` B, SHA-256 с отказом на 1 байте до компиляции, маршрутизация `onDevice` / `OnDeviceLLMBackend`, `TranscriptionService` без ключа и URL, `attempts == 1`, non-retryable локальные ошибки, защита от подмены на «No internet», `isRuntimeSupported(osMajorVersion:)` (`13/14 → false`, `15/26 → true`), `effectiveLLMProvider` и пустые LLM-URL/ключ при `onDevice + none`, загрузка синтетических PCM16 WAV через `GigaAMMelExtractor.loadSamples(from:)` без ошибки EOF (`testLoadSamples16kMonoPCM16WAV`: 16 kHz mono `24_000` / `70_000` кадров; `testLoadSamplesResamples48kStereoPCM16WAV`: 48 kHz stereo `48_000` / `72_000` кадров → 16 kHz mono)
-- [ ] `[new]` GigaAMLiveTranscriptionTests: 8 тестов §12c — контракты `RealtimeTranscriptBackend` (`16_000`/`false` vs `24_000`/`true`) и `AppSettingsDefaults.onDeviceLivePreviewEnabled == true`; `appendPCM16` (Int16 LE → Float32 `[-1, 1)`, пустые/нечётный байт/до start/после cancel); single-flight coalescing / drop-while-busy; фильтр тишины (ровно 1 завершающий прогон после речи → 0 на тишине → пробуждение на голосе); стабилизация `onPartialUpdate` на main queue (без дублей и пустой перезаписи); rollover `> 480_000` через silence-valley + `LiveTranscriptAccumulator`; кооперативная отмена `cancel()` / `commitAndAwaitFinal() == ""` без поздних `onPartialUpdate`; `GigaAMModelRuntime.transcribeSamples(_:computeMode:)` (`localModelNotInstalled` на пустом каталоге)
+- [ ] `[new]` GigaAMLiveTranscriptionTests: 10 тестов §12c — контракты `RealtimeTranscriptBackend` (`16_000`/`false` vs `24_000`/`true`) и `AppSettingsDefaults.onDeviceLivePreviewEnabled == true`; `appendPCM16` (Int16 LE → Float32 `[-1, 1)`, пустые/нечётный байт/до start/после cancel); single-flight coalescing / drop-while-busy; фильтр тишины (ровно 1 завершающий прогон после речи → 0 на тишине → пробуждение на голосе); стабилизация `onPartialUpdate` на main queue (без дублей и пустой перезаписи); rollover `> 480_000` через silence-valley + `LiveTranscriptAccumulator`; кооперативная отмена `cancel()` / `commitAndAwaitFinal() == ""` без поздних `onPartialUpdate`; `GigaAMModelRuntime.transcribeSamples(_:computeMode:)` (`localModelNotInstalled` на пустом каталоге); `testSilentRolloverDropsEntireSettledWindowWithoutDuplication` `[new]` (полный сброс settled-окна на тихом rollover без дублирования слов и 0 вызовов CoreML на тишине); `testActiveRolloverWithEmptyPrefixClearsStaleInterim` `[new]` (безусловный `feedFinal(prefixText)` перед `endSegment()` при пустом префиксе)
 - [ ] Тесты без сети и без AppKit-зависимостей; компоновка только с TEST_PRODUCTION_SOURCES (спека 33)
 
 ---
@@ -864,7 +884,7 @@ Mel front-end (`GigaAMMelExtractor`, спека 10 §8.3):
 
 | Сущность | Раздел |
 |---|---|
-| `Tests/GigaAMLiveTranscriptionTests.swift`, `enum GigaAMLiveTranscriptionTests` (8 тестов), вызов `GigaAMLiveTranscriptionTests.run()` в `TestMain` `[new]` | §1.1, §12c, §13 |
+| `Tests/GigaAMLiveTranscriptionTests.swift`, `enum GigaAMLiveTranscriptionTests` (10 тестов, включая № 9 `testSilentRolloverDropsEntireSettledWindowWithoutDuplication` `[new]` и № 10 `testActiveRolloverWithEmptyPrefixClearsStaleInterim` `[new]`), вызов `GigaAMLiveTranscriptionTests.run()` в `TestMain` `[new]` | §1.1, §12c, §13 |
 | `AppSettingsDefaultsTests.testOnDeviceLivePreviewIsEnabledByDefault` (`AppSettingsDefaults.onDeviceLivePreviewEnabled == true`) `[new]` | §12 |
 | проверяемые продакшн-сущности ADR-0013: `GigaAMLiveTranscriptionService`, `SampleTranscriber`, `TimingConfiguration`, `RealtimeTranscriptBackend.preferredInputSampleRate` / `providesFinalTranscript`, `GigaAMModelRuntime.transcribeSamples(_:computeMode:)`, `AppSettingsDefaults.onDeviceLivePreviewEnabled` `[new]` | §12, §12c, §13 |
 | `Tests/GigaAMTests.swift`, `enum GigaAMTests` (18 тестов, включая `testLoadSamples16kMonoPCM16WAV` и `testLoadSamplesResamples48kStereoPCM16WAV`), вызов `GigaAMTests.run()` в `TestMain` `[new]` | §1.1, §12b |
