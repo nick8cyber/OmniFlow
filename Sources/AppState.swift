@@ -371,7 +371,20 @@ final class AppState: ObservableObject, @unchecked Sendable {
         didSet {
             UserDefaults.standard.set(gigaAMComputeMode.rawValue, forKey: GigaAMComputeMode.storageKey)
             if oldValue != gigaAMComputeMode {
+                if let service = realtimeService, !service.providesFinalTranscript {
+                    tearDownRealtimeService()
+                }
                 Task { await GigaAMModelRuntime.shared.unload() }
+            }
+        }
+    }
+    @Published var onDeviceLivePreviewEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(onDeviceLivePreviewEnabled, forKey: "on_device_live_preview_enabled")
+            if !onDeviceLivePreviewEnabled,
+               let service = realtimeService,
+               !service.providesFinalTranscript {
+                tearDownRealtimeService()
             }
         }
     }
@@ -660,6 +673,8 @@ final class AppState: ObservableObject, @unchecked Sendable {
         gigaAMComputeMode = GigaAMComputeMode(
             rawValue: UserDefaults.standard.string(forKey: GigaAMComputeMode.storageKey) ?? ""
         ) ?? .cpuExact
+        onDeviceLivePreviewEnabled = UserDefaults.standard.object(forKey: "on_device_live_preview_enabled") as? Bool
+            ?? AppSettingsDefaults.onDeviceLivePreviewEnabled
         postProcessingModel = UserDefaults.standard.string(forKey: "post_processing_model") ?? Self.defaultPostProcessingModel
         postProcessingFallbackModel = UserDefaults.standard.string(forKey: "post_processing_fallback_model") ?? Self.defaultPostProcessingFallbackModel
         contextModel = UserDefaults.standard.string(forKey: "context_model") ?? Self.defaultContextModel
@@ -1571,6 +1586,12 @@ final class AppState: ObservableObject, @unchecked Sendable {
 
         isRecording = false
         restoreAudioInterruptionIfNeeded()
+        if let service = realtimeService, !service.providesFinalTranscript {
+            audioRecorder.onPCM16Samples = nil
+            audioRecorder.setPCM16SampleRate(AudioRecorder.realtimeSampleRate)
+            service.cancel()
+            realtimeService = nil
+        }
         isTranscribing = true
         statusText = "Preparing audio..."
         errorMessage = nil
@@ -1630,6 +1651,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
         let activeRealtime = realtimeService
         realtimeService = nil
         audioRecorder.onPCM16Samples = nil
+        audioRecorder.setPCM16SampleRate(AudioRecorder.realtimeSampleRate)
         transcriptionTask?.cancel()
 
         guard isTranscribing else {
@@ -2152,6 +2174,10 @@ final class AppState: ObservableObject, @unchecked Sendable {
                                              fileURL: URL,
                                              peakAudioLevel: Float) async throws -> String {
         if let realtimeService {
+            guard realtimeService.providesFinalTranscript else {
+                realtimeService.cancel()
+                return try await fileService.transcribe(fileURL: fileURL)
+            }
             try Task.checkCancellation()
             do {
                 let liveText = try await withTaskCancellationHandler {
@@ -2269,11 +2295,20 @@ final class AppState: ObservableObject, @unchecked Sendable {
     // MARK: Realtime streaming
 
     private func startRealtimeStreamingIfEnabled() {
-        guard realtimeStreamingEnabled else { return }
-        guard aiProvider != .onDevice,
-              !GigaAMModelCatalog.handlesModel(transcriptionModel) else {
+        // On-device GigaAM-v4 is checked first (before `realtimeStreamingEnabled`):
+        // never open a cloud WebSocket for local dictation (ADR-0012 / ADR-0013).
+        if aiProvider == .onDevice || GigaAMModelCatalog.handlesModel(transcriptionModel) {
+            guard onDeviceLivePreviewEnabled,
+                  GigaAMModelCatalog.isRuntimeSupported,
+                  gigaAMModelManager.state == .ready,
+                  !gigaAMModelManager.isDeleting else {
+                return
+            }
+            start(realtimeService: GigaAMLiveTranscriptionService(computeMode: gigaAMComputeMode))
             return
         }
+
+        guard realtimeStreamingEnabled else { return }
         let model = realtimeStreamingModel.trimmingCharacters(in: .whitespacesAndNewlines)
         if GeminiLiveTranscription.handlesModel(model) {
             let configuration = GeminiLiveTranscriptionService.Configuration(
@@ -2310,6 +2345,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
         service.onPartialUpdate = { [weak self] text in
             self?.overlayManager.updateInterimTranscript(text)
         }
+        audioRecorder.setPCM16SampleRate(service.preferredInputSampleRate)
         audioRecorder.onPCM16Samples = { [weak service] data in
             service?.appendPCM16(data)
         }
@@ -2317,6 +2353,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
 
     private func tearDownRealtimeService() {
         audioRecorder.onPCM16Samples = nil
+        audioRecorder.setPCM16SampleRate(AudioRecorder.realtimeSampleRate)
         realtimeService?.cancel()
         realtimeService = nil
         overlayManager.updateInterimTranscript("")

@@ -242,7 +242,7 @@ struct SetupView: View {
                             Text("Advanced Provider Settings")
                                 .font(.callout.weight(.semibold))
                             Text(appState.aiProvider == .onDevice
-                                 ? "Performance profile and optional LLM backend"
+                                 ? "Performance profile, live preview, and optional LLM backend"
                                  : "Base URL and model IDs")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)

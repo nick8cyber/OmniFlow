@@ -197,6 +197,7 @@ enum GigaAMTranscriber {
     static func greedyDecode(features: GigaAMMelFeatures,
                              backend: GigaAMCoreMLBackend) throws -> [Int] {
         guard features.melFrames > 0 else { return [] }
+        try Task.checkCancellation()
 
         let (encoded, encodedLength) = try backend.encode(features: features.features,
                                                           length: features.length)
@@ -493,6 +494,34 @@ actor GigaAMModelRuntime {
         let elapsedMs = Int((CFAbsoluteTimeGetCurrent() - start) * 1000)
         os_log(.info, log: localTranscriptionLog,
                "on-device transcription finished in %{public}d ms (%{public}d samples)",
+               elapsedMs, samples.count)
+        return transcript
+    }
+
+    func transcribeSamples(_ samples: [Float], computeMode: GigaAMComputeMode) async throws -> String {
+        guard GigaAMModelCatalog.isRuntimeSupported else {
+            throw TranscriptionError.localModelInvalid(GigaAMModelCatalog.unsupportedRuntimeMessage)
+        }
+        activeTranscriptions += 1
+        cancelIdleUnloadTimer()
+        defer {
+            activeTranscriptions -= 1
+            if activeTranscriptions == 0, loadedBackend != nil {
+                scheduleIdleUnload()
+            }
+        }
+
+        try Task.checkCancellation()
+        let (backend, tokenizer) = try ensureLoaded(computeMode: computeMode)
+        try Task.checkCancellation()
+
+        let start = CFAbsoluteTimeGetCurrent()
+        let transcript = try GigaAMTranscriber.transcribe(samples: samples,
+                                                          backend: backend,
+                                                          tokenizer: tokenizer)
+        let elapsedMs = Int((CFAbsoluteTimeGetCurrent() - start) * 1000)
+        os_log(.info, log: localTranscriptionLog,
+               "on-device live preview finished in %{public}d ms (%{public}d samples)",
                elapsedMs, samples.count)
         return transcript
     }

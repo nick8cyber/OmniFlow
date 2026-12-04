@@ -77,7 +77,9 @@ final class LockedConverterCache {
     func get(matching sourceFormat: AVAudioFormat, target: AVAudioFormat) -> AVAudioConverter? {
         lock.lock()
         defer { lock.unlock() }
-        if let converter, converter.inputFormat == sourceFormat {
+        if let converter,
+           converter.inputFormat == sourceFormat,
+           converter.outputFormat == target {
             return converter
         }
         let created = AVAudioConverter(from: sourceFormat, to: target)
@@ -130,6 +132,7 @@ final class AudioRecorder: NSObject, ObservableObject, AVCaptureAudioDataOutputS
     /// Powers the "decided not to speak" gate in AppState.
     private(set) var lastRecordingSpeechSeconds: Double = 0
     private let pcm16ForwardingLock = OSAllocatedUnfairLock<Bool>(initialState: false)
+    private let pcm16SampleRateLock = OSAllocatedUnfairLock<Int>(initialState: AudioRecorder.realtimeSampleRate)
     private let rmsSamplesLock = OSAllocatedUnfairLock<[Float]>(initialState: [])
     private static let rmsSampleCap = 4000
     private var loggedCaptureFormat = false
@@ -146,6 +149,8 @@ final class AudioRecorder: NSObject, ObservableObject, AVCaptureAudioDataOutputS
 
     private let recordingTargetFormat = AVAudioFormat(
         commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true)!
+    private let pcm16Format16k = AVAudioFormat(
+        commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true)!
     private let pcm16TargetFormat = AVAudioFormat(
         commonFormat: .pcmFormatInt16,
         sampleRate: Double(AudioRecorder.realtimeSampleRate),
@@ -154,6 +159,18 @@ final class AudioRecorder: NSObject, ObservableObject, AVCaptureAudioDataOutputS
     override init() {
         super.init()
         sessionQueue.setSpecific(key: Self.sessionQueueKey, value: 1)
+    }
+
+    func setPCM16SampleRate(_ sampleRate: Int) {
+        guard sampleRate > 0 else { return }
+        let changed = pcm16SampleRateLock.withLock { current -> Bool in
+            guard current != sampleRate else { return false }
+            current = sampleRate
+            return true
+        }
+        if changed {
+            pcm16ConverterCache.reset()
+        }
     }
 
     // MARK: - Lifecycle
@@ -529,8 +546,9 @@ final class AudioRecorder: NSObject, ObservableObject, AVCaptureAudioDataOutputS
                    "capture format: %{public}@",
                    String(describing: pcmBuffer.format.settings))
         }
+        let recorded16kBuffer: AVAudioPCMBuffer
         do {
-            try appendSampleBufferToFile(pcmBuffer)
+            recorded16kBuffer = try appendSampleBufferToFile(pcmBuffer)
         } catch {
             fileWriteErrorLock.withLock {
                 if self.fileWriteError == nil {
@@ -543,7 +561,7 @@ final class AudioRecorder: NSObject, ObservableObject, AVCaptureAudioDataOutputS
             reportRecordingFailure(error)
             return
         }
-        emitPCM16IfNeeded(pcmBuffer)
+        emitPCM16IfNeeded(pcmBuffer, recorded16kBuffer: recorded16kBuffer)
         bufferCountLock.withLock { $0 += 1 }
         let rms = updateAudioLevel(pcmBuffer)
         let bufferNumber = bufferCountLock.withLock { $0 }
@@ -577,7 +595,7 @@ final class AudioRecorder: NSObject, ObservableObject, AVCaptureAudioDataOutputS
         ]
     }
 
-    private func appendSampleBufferToFile(_ pcmBuffer: AVAudioPCMBuffer) throws {
+    private func appendSampleBufferToFile(_ pcmBuffer: AVAudioPCMBuffer) throws -> AVAudioPCMBuffer {
         let sourceFormat = try validatedPCMBufferFormat(pcmBuffer.format,
                                                         context: "capture sample buffer")
         let targetFormat = activeAudioFormat ?? recordingTargetFormat
@@ -610,6 +628,7 @@ final class AudioRecorder: NSObject, ObservableObject, AVCaptureAudioDataOutputS
         }
         try activeAudioFile?.write(from: outputBuffer)
         recordedFrameCount += AVAudioFramePosition(outputBuffer.frameLength)
+        return outputBuffer
     }
 
     @discardableResult
@@ -649,9 +668,10 @@ final class AudioRecorder: NSObject, ObservableObject, AVCaptureAudioDataOutputS
         tempFileURL = nil
     }
 
-    // MARK: - Realtime branch (24 kHz Int16 stream)
+    // MARK: - Realtime branch (16 kHz direct or 24 kHz Int16 stream)
 
-    private func emitPCM16IfNeeded(_ pcmBuffer: AVAudioPCMBuffer) {
+    private func emitPCM16IfNeeded(_ pcmBuffer: AVAudioPCMBuffer,
+                                   recorded16kBuffer: AVAudioPCMBuffer? = nil) {
         // Re-entrancy containment: a nested audio-chunk callback (each level
         // nests on the Live state lane) overflowed the 520 KB GCD stack once
         // the chain reached ~240 levels. Drop nested emits.
@@ -664,15 +684,48 @@ final class AudioRecorder: NSObject, ObservableObject, AVCaptureAudioDataOutputS
         defer { pcm16ForwardingLock.withLock { $0 = false } }
         let callback = onPCM16Samples
         guard callback != nil else { return }
+
+        let targetSampleRate = pcm16SampleRateLock.withLock { $0 }
+
+        if targetSampleRate == 16_000,
+           let recorded16kBuffer,
+           let int16ChannelData = recorded16kBuffer.int16ChannelData {
+            let byteCount = Int(recorded16kBuffer.frameLength) * MemoryLayout<Int16>.size
+            guard byteCount > 0 else { return }
+            let data = Data(bytes: int16ChannelData[0], count: byteCount)
+            callback?(data)
+            return
+        }
+
+        let targetFormat: AVAudioFormat
+        if targetSampleRate == AudioRecorder.realtimeSampleRate {
+            targetFormat = pcm16TargetFormat
+        } else if targetSampleRate == 16_000 {
+            targetFormat = pcm16Format16k
+        } else {
+            guard let customFormat = AVAudioFormat(commonFormat: .pcmFormatInt16,
+                                                   sampleRate: Double(targetSampleRate),
+                                                   channels: 1,
+                                                   interleaved: true) else { return }
+            targetFormat = customFormat
+        }
+
         guard let sourceFormat = try? validatedPCMBufferFormat(
                 pcmBuffer.format,
-                context: "realtime transcription sample buffer"),
-              let converter = pcm16ConverterCache.get(matching: sourceFormat,
-                                                      target: pcm16TargetFormat),
-              let outputBuffer = try? convertRecordingBuffer(from: pcmBuffer,
-                                                             using: converter,
-                                                             to: pcm16TargetFormat),
-              let int16ChannelData = outputBuffer.int16ChannelData else { return }
+                context: "realtime transcription sample buffer") else { return }
+
+        let outputBuffer: AVAudioPCMBuffer
+        if sourceFormat == targetFormat {
+            outputBuffer = pcmBuffer
+        } else {
+            guard let converter = pcm16ConverterCache.get(matching: sourceFormat,
+                                                          target: targetFormat),
+                  let converted = try? convertRecordingBuffer(from: pcmBuffer,
+                                                              using: converter,
+                                                              to: targetFormat) else { return }
+            outputBuffer = converted
+        }
+        guard let int16ChannelData = outputBuffer.int16ChannelData else { return }
         let byteCount = Int(outputBuffer.frameLength) * MemoryLayout<Int16>.size
         guard byteCount > 0 else { return }
         let data = Data(bytes: int16ChannelData[0], count: byteCount)

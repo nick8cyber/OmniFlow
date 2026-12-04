@@ -18,6 +18,7 @@
 | [0010](0010-gemini-transcription-mode.md) | accepted | Режим транскрипции Gemini smart/verbatim настраиваемый; verbatim идёт в OmniFlow cleanup |
 | [0011](0011-local-pasteboard-handoff-isolation.md) | accepted | Временная запись и откат буфера диктовки изолированы на текущем Mac (.currentHostOnly), remote Universal Clipboard и file promises не вычитываются |
 | [0012](0012-on-device-gigaam-v4-coreml.md) | accepted | Локальное распознавание речи GigaAM-v4 E2E RNN-T (CoreML) как третий режим провайдера onDevice с опциональным OnDeviceLLMBackend и SHA-256 проверкой весов |
+| [0013](0013-on-device-gigaam-live-preview.md) | accepted | Локальное потоковое live-превью в оверлее для On-Device (GigaAM-v4) через 16 кГц PCM16 и single-flight CoreML с финалом по WAV |
 Дерево принятия решений: [decision-tree.md](decision-tree.md).
 
 Правило: новое значимое решение → новый файл `NNNN-kebab-title.md` + строка

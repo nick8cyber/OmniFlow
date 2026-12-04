@@ -607,6 +607,14 @@ struct OnDeviceProviderFields: View {
             }
 
             VStack(alignment: .leading, spacing: 4) {
+                Toggle("Live preview while recording", isOn: $appState.onDeviceLivePreviewEnabled)
+                    .toggleStyle(.switch)
+                Text("Shows recognized words in the floating overlay while you speak. Turn off to reduce CPU use on older Macs.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
                 Picker("LLM Backend", selection: $appState.onDeviceLLMBackend) {
                     ForEach(OnDeviceLLMBackend.allCases) { backend in
                         Text(backend.title).tag(backend)

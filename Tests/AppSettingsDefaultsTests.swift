@@ -7,6 +7,7 @@ enum AppSettingsDefaultsTests {
     static func run() {
         testCommandModeIsDisabledByDefault()
         testManualModifierDefaultsToOption()
+        testOnDeviceLivePreviewIsEnabledByDefault()
     }
 
     private static func testCommandModeIsDisabledByDefault() {
@@ -17,5 +18,10 @@ enum AppSettingsDefaultsTests {
     private static func testManualModifierDefaultsToOption() {
         expectEqual(AppSettingsDefaults.commandModeManualModifierRawValue, "option",
                     "manual Edit Mode modifier defaults to Option (Command collides with the default toggle binding)")
+    }
+
+    private static func testOnDeviceLivePreviewIsEnabledByDefault() {
+        expectEqual(AppSettingsDefaults.onDeviceLivePreviewEnabled, true,
+                    "on-device live preview must be enabled by default (ADR-0013)")
     }
 }
