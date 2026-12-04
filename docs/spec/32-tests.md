@@ -1,17 +1,17 @@
 # 32 — Тесты
 
-Спека тестового слоя. Референс: `Tests/` — **22 файла**: `TestMain.swift`,
-`TestSupport.swift` и **20 сюитов**: `AIProviderTests`,
+Спека тестового слоя. Референс: `Tests/` — **23 файла**: `TestMain.swift`,
+`TestSupport.swift` и **21 сюит**: `AIProviderTests`,
 `AppContextServiceTests`, `AppSettingsDefaultsTests`,
-`GeminiLiveTranscriptionTests`, `GeminiTranscriptionTests`,
+`GeminiLiveTranscriptionTests`, `GeminiTranscriptionTests`, `GigaAMTests` `[new]`,
 `LiveAudioLevelNormalizerTests`, `LiveFinishDecisionTests`,
 `LiveTranscriptAccumulatorTests`, `LLMCooldownManagerTests`,
 `ModelConfigurationTests`, `ModelListServiceTests`, `OverlayTextFitterTests`,
 `PasteGateTests`, `PasteboardPolicyTests`, `PostProcessingFallbackTests`,
 `SemanticVersionTests`, `ShortcutCoreTests`, `SpeechHeuristicsTests`,
 `TranscriptionServiceTests`, `TranscriptTextCoreTests`.
-(Сюиты добавлялись последовательно по спекам/аудитам и ADR-0004/0009/0011;
-для всех 20 актуальный порядок вызова закреплён в `TestMain.swift`.)
+(Сюиты добавлялись последовательно по спекам/аудитам и ADR-0004/0009/0011/0012;
+для всех 21 актуальный порядок вызова закреплён в `TestMain.swift`.)
 
 Никакого XCTest: свой мини-раннер на `fatalError`. Первое непройденное
 ожидание роняет процесс с `file:line` — это и есть «красный» прогон.
@@ -34,6 +34,7 @@ struct OmniFlowTests {
         AppSettingsDefaultsTests.run()
         GeminiLiveTranscriptionTests.run()
         GeminiTranscriptionTests.run()
+        GigaAMTests.run()                // [new] ADR-0012, §12b
         LiveAudioLevelNormalizerTests.run()
         LiveFinishDecisionTests.run()
         LiveTranscriptAccumulatorTests.run()
@@ -437,9 +438,13 @@ context-модели; `ModelConfiguration` (пересечение со спек
   обратный — `whisper-large-v3`; свои модели не трогаются;
 - `adjustedLiveModel`: переход на Gemini ставит `gemini-3.5-transcribe-live`,
   уход с Gemini сбрасывает в пусто (дефолт провайдера);
-- `skipsLLMCleanup(geminiTranscriptionMode:)`: true только у `.gemini` +
+- `skipsLLMCleanup(geminiTranscriptionMode:onDeviceLLMBackend:)`: true только у `.gemini` +
   `.smart`; `.gemini` + `.verbatim` → false (cleanup OmniFlow работает),
-  у `.openAICompatible` — всегда false.
+  у `.openAICompatible` — всегда false. `[new]` Параметр `onDeviceLLMBackend`
+  обязателен (без значения по умолчанию, спека 01 §2.1): все четыре
+  существующих вызова в `Tests/AIProviderTests.swift` передают его явно
+  (`onDeviceLLMBackend: .none`) — иначе тестовая сборка не компилируется;
+  для `.gemini` / `.openAICompatible` значение бэкенда на результат не влияет.
 
 ## 9. LLMCooldownManagerTests (спека cooldown)
 
@@ -572,6 +577,128 @@ Translate (`translateVerbatim`, spec 11 §4.7):
 
 ---
 
+## 12b. GigaAMTests (спека 10 §8, 22 §4a, ADR-0012) `[new]`
+
+Файл `Tests/GigaAMTests.swift` `[new]`, `enum GigaAMTests` `[new]`; `run()` вызывает
+14 тестов. Все проверки детерминированы: **без сети, без 483 МБ весов и без
+реального аудио** — синтетические сигналы (синус 440 Гц, тишина,
+псевдослучайный шум из фиксированного LCG-сида), синтетические
+токены, скриптованный in-process `MockGigaAMBackend: GigaAMCoreMLBackend` (счётчики
+вызовов `encode` / `decoderStep` / `joint`) и временные файлы в
+`FileManager.default.temporaryDirectory/<UUID>` (удаляются в конце теста).
+
+Mel front-end (`GigaAMMelExtractor`, спека 10 §8.3):
+1. **testMelFrameCount** — `melFrameCount(sampleCount:)`: `0 → 0`, `319 → 0`,
+   `320 → 1`, `32_000 → 199`, `480_000 → 2999`, `960_000 → 2999` (кап).
+2. **testFeaturesShapeAndPadding** — `features(for:)` на 32 000 отсчётах синуса:
+   `features.shape == [1, 64, 2999]`, `dataType == .float32`, `length.shape == [1]`,
+   `length[0] == 199`, все значения `t ∈ 199..<2999` равны `0`, значения `t < 199`
+   конечны; вход из 300 отсчётов → `GigaAMTranscriber.transcribe` возвращает `""`
+   при **0** вызовов мок-бэкенда.
+3. **testPeriodicHannWindow** — `periodicHannWindow()`: 320 значений, `w[0] == 0`,
+   `w[160] == 1`, `w[80] ≈ 0.5` (±1e-6), симметрия `w[n] == w[320 − n]` (periodic, не
+   symmetric-окно).
+4. **testHTKMelFilterBank** — `htkMelFilterBank()`: `161 × 64` значений, все в
+   `[0, 1]`; каждый из 64 фильтров имеет ненулевой коэффициент; `FB[0, *] == 0`
+   (0 Гц) и `abs(FB[160, 63]) < 1e-6` (8000 Гц = верхняя граница; точное
+   `== 0` запрещено: HTK round-trip `melToHzHTK(hzToMelHTK(8000))` даёт
+   `8000.000000000002`, и в `Float` коэффициент ≈ `5.498e-15`); максимум фильтра `j`
+   лежит в одном из двух бинов, соседних с `melToHzHTK(m_{j+1})`;
+   `hzToMelHTK(700) == 2595 · log10(2)` (HTK-формулы §8.3, не Slaney).
+5. **testLogClampUsesNaturalLog** — 32 000 нулевых отсчётов → каждое значение
+   `logMelSpectrogram` равно `logf(1e-9)` (≈ −20.723 — натуральный логарифм с
+   нижним клампом, не `log10`); синус 440 Гц (амплитуда 0.5) даёт конечные
+   значения, не все равные `logf(1e-9)`, и все `≤ logf(1e9)`.
+6. **testSilenceValleyChunking** — `chunkRanges(for:)`: 480 000 отсчётов → один кусок
+   `0..<480_000`; 1 000 000 отсчётов шума с нулевой вставкой
+   `440_000..<443_200` → первый разрез ровно `440_800` (раннее целиком тихое
+   окно `440_000` + 800), куски смежны и покрывают `0..<1_000_000`, каждый
+   `≤ 480_000`; склейка текстов кусков на моке — через одиночный пробел.
+
+Токенайзер (спека 10 §8.6):
+7. **testTokenizerDecode** — 1024 синтетических куска (`[0] = "<unk>"`,
+   `[1] = "▁При"`, `[2] = "вет"`, `[3] = ","`, `[4] = "▁мир"`, остальные `"▁x<i>"`):
+   `decode([1, 2, 3, 0, 4, 1024, -1])` == `"Привет, мир"` (skip `<unk>`, индексы вне
+   `1..<1024`, `▁ → " "`, trim); 1023 куска → `init(pieces:)` бросает
+   `TranscriptionError.localModelInvalid`.
+
+Жадный RNN-T на мок-бэкенде (спека 10 §8.4–8.5):
+8. **testGreedyDecodeBlankAndMultiSymbol** — `melFrames = 199` →
+   `validEncodedFrames(melFrames: 199, encodedLength: 750) == 50`; скрипт joint: на
+   `t = 0` — `[7, 9, 1024]`, далее `1024`: результат `[7, 9]`; `decoderStep` вызван
+   ровно 3 раза (стартовый с токеном `1024` и нулевыми `h`/`c` + по одному на
+   токен), blank не вызывает `DecoderStep`; `joint` вызван `3 + 49` раз;
+   `h_in`/`c_in` каждого шага = `h_out`/`c_out` предыдущего.
+9. **testGreedyDecodeCapsSymbolsPerStep** — joint всегда отдаёт `5`, `validFrames = 3`
+   → ровно `30` токенов (`maxSymbolsPerStep = 10` на каждый `t`), `decoderStep`
+   вызван `1 + 30` раз; `encodedLength` меньше формулы → берётся минимум, `0` →
+   пустой результат без вызовов `joint`.
+10. **testStrideSafeTensorAccess** — мок возвращает `encoded [1, 768, 750]` с
+    нетривиальными `strides` (транспонированная раскладка
+    `MLMultiArray(dataPointer:shape:dataType:strides:)`, `strides = [576_000, 1, 768]`) и
+    значениями `c + 1000 · t`: `enc_t`, переданный в `joint`, содержит ровно
+    `c + 1000 · t`; `logits [1, 1025]` со `strides = [2050, 2]` (через элемент) —
+    `argmax` находит заданный индекс, ничья → меньший индекс; `features` с
+    нестандартными `strides` читается через `float(at:in:)` без потерь.
+
+Артефакты и установка (спека 22 §4a):
+11. **testArtifactManifestMatchesRevision** — `GigaAMModelCatalog.artifacts.count == 11`,
+    сумма `byteCount == 483_142_745 == totalByteCount`, каждый `sha256` — 64 символа
+    `[0-9a-f]`, `relativePath` уникальны и совпадают с таблицей §4a.2 (включая
+    размеры и хеши строк #5 и #7), `revision ==
+    "4501b92b55f6a6d22adc2bbd3f58491b999e0d32"`, `remoteURL` каждого файла —
+    `https://huggingface.co/smkrv/gigaam-v4-e2e-rnnt-coreml/resolve/<revision>/<relativePath>`.
+12. **testChecksumRejectsOneByteCorruptionBeforeCompile** — синтетический staging из
+    3 фейковых `.mlpackage` + 2 JSON (детерминированные байты, ожидаемые SHA-256
+    считаются `CryptoKit` в тесте): `verifyArtifact` проходит;
+    `installVerifiedArtifacts(…, compileModel:)` вызывает `compileModel` ровно 3 раза и
+    только после проверки всех файлов; инверсия **одного байта** в любом
+    файле (и отдельно — усечение на 1 байт) → `TranscriptionError.localModelInvalid`,
+    `compileModel` вызван **0** раз, `Compiled/` не создан.
+
+Маршрутизация и ошибки (спека 10 §1.1, §3, §8.7; 11 §11; 00 §2.10):
+13. **testOnDeviceProviderRouting** — `AIProvider.onDevice.rawValue == "onDevice"`,
+    `title == "On-Device (GigaAM-v4)"`, `sfSymbol == "waveform.and.mic"`;
+    `migrate(stored: "onDevice", …) == .onDevice`, `migrate(stored: nil,
+    transcriptionModel: "gigaam-v4-e2e-rnnt") == .onDevice`;
+    `adjustedBatchModel(whisper, .onDevice) == "gigaam-v4-e2e-rnnt"`,
+    `adjustedBatchModel(gigaam, .openAICompatible) == "whisper-large-v3"`,
+    `adjustedBatchModel(gigaam, .gemini) == "gemini-3.5-transcribe"`,
+    `adjustedLiveModel(_, .onDevice) == ""`; `skipsLLMCleanup(geminiTranscriptionMode:onDeviceLLMBackend:)`
+    (параметр передаётся явно — дефолта нет) у `.onDevice`:
+    `.none → true`, `.gemini` / `.openAICompatible → false`; `hasLLMBackend` у `.onDevice`
+    + `.none` → `false`, у всех остальных → `true`; `OnDeviceLLMBackend.llmProvider`
+    (`nil` / `.gemini` / `.openAICompatible`), `storageKey == "on_device_llm_backend"`;
+    `GigaAMComputeMode.storageKey == "gigaam_compute_mode"`, `cpuExact` → оба
+    `MLComputeUnits` `.cpuOnly`, `neuralEngine` → encoder `.cpuAndNeuralEngine`, head
+    `.cpuOnly`; `handlesModel("  GigaAM-V4-E2E-RNNT ")` true, `handlesModel("whisper-large-v3")`
+    false; `ModelConfiguration.transcriptionModels` содержит `"gigaam-v4-e2e-rnnt"`.
+14. **testLocalTranscriptionServiceContract** — `TranscriptionService(apiKey: "",
+    baseURL: "", transcriptionModel: "gigaam-v4-e2e-rnnt")` не бросает (тот же вызов
+    с `whisper-large-v3` бросает `invalidBaseURL`); `transcriptionAttempts(forModel:)`:
+    GigaAM → `1`, whisper → `3`; `effectiveTimeoutSeconds(forModel:configuredSeconds:)`:
+    `(gigaam, 20) → 60`, `(gigaam, 90) → 90`, `(whisper, 20) → 20`;
+    `transcribeWithRetries(attempts: 1)` с пустым результатом → ровно 1 вызов и
+    `emptyTranscript`; `isRetryableTranscriptionError == false` для
+    `.localModelNotInstalled`, `.localModelInvalid("x")`, `.localInferenceFailed("x")`;
+    `isLocalModelError` — `true` для трёх локальных кейсов и `false` для остальных;
+    `[new]` `timeoutError(forModel:timeoutSeconds:)`: `(gigaam, 60)` →
+    `.localInferenceFailed("Transcription timed out — try again.")` с
+    `isLocalModelError == true` и `isRetryableTranscriptionError == false`,
+    `(whisper, 20)` → `.transcriptionTimedOut(20)` с `isLocalModelError == false`;
+    `localizedDescription` локальных ошибок (в нижнем регистре, включая
+    локальный таймаут) не содержит сетевых триггеров эвристик
+    `formattedTranscriptionError` (`"offline"`, `"network"`, `"internet connection"`,
+    `"not connected"`, `"cannot find host"`); `"timed out"` допустимо только в
+    локальном таймауте, который `formattedTranscriptionError` перехватывает на
+    шаге 0 по `isLocalModelError` до обращения к `NetworkMonitor.isOnline` —
+    локальная ошибка не может превратиться в
+    `"No internet — check connection"` даже без сети. (`AppState.swift` тянет AppKit и в тестовую
+    компоновку не входит; контракт `formattedTranscriptionError` закреплён через
+    `isLocalModelError` и инвариант текстов, спека 01 §4.1.)
+
+---
+
 ## 13. Матрица «сьют → продакшн-файл»
 
 | Сьют | Тестирует (продакшн) | Спека |
@@ -596,12 +723,13 @@ Translate (`translateVerbatim`, spec 11 §4.7):
 | `AppSettingsDefaultsTests` | `Sources/AppSettingsDefaults.swift` (читается AppState) | 00 §2.2 |
 | `SpeechHeuristicsTests` | `Sources/SpeechHeuristics.swift` | 10 §7.3, ADR-0004 |
 | `AIProviderTests` | `Sources/AIProvider.swift` (миграция/подстройка моделей/скип cleanup) | 30 §6.3 |
+| `GigaAMTests` `[new]` | `Sources/GigaAMModelCatalog.swift`, `GigaAMMelExtractor.swift`, `GigaAMTokenizer.swift`, `GigaAMTranscriber.swift`, `GigaAMModelManager.swift` `[new]` (+ `AIProvider.swift`, `TranscriptionService.swift`, `ModelConfiguration.swift`: маршрутизация `onDevice`) | 10 §8, 22 §4a, ADR-0012 |
 
 ---
 
 ## Чек-лист реализации тестов
 
-- [ ] TestMain `@main` вызывает 20 сьютов в фиксированном порядке (`OverlayTextFitterTests` — первым), печатает `OmniFlowTests passed`
+- [ ] TestMain `@main` вызывает 21 сьют в фиксированном порядке (`OverlayTextFitterTests` — первым, `GigaAMTests` `[new]` — сразу после `GeminiTranscriptionTests`), печатает `OmniFlowTests passed`
 - [ ] TestSupport: expect / expectEqual / expectApproximatelyEqual (accuracy 1e-6) на fatalError c #filePath/#line
 - [ ] Каждый сьют — enum со static run() и приватными test-функциями
 - [ ] SemanticVersion: 4 теста §2, включая каноническую цепочку prerelease
@@ -618,4 +746,17 @@ Translate (`translateVerbatim`, spec 11 §4.7):
 - [ ] AppSettingsDefaults: command mode `false`, manual modifier `option` (§12)
 - [ ] PasteboardPolicy: 4 теста §12a — маркеры Universal Clipboard, пропуск snapshot для remote и при отключённом preserveClipboard, фильтрация lazy file promises, 4 transient-маркера (§12a)
 - [ ] AIProvider: миграция по модели, batch/live-подстройка при смене провайдера, skipsLLMCleanup по режиму smart/verbatim (§8d)
+- [ ] `[new]` GigaAM: 14 тестов §12b — mel (`32_000 → 199`, `480_000 → 2999`, `< 320 → 0`, `[1, 64, 2999]`, Hann, 64 HTK, `ln(clamp)`), silence-valley chunking, токенайзер, жадный RNN-T на моке (blank / multi-symbol / кап 10 / strides), манифест 11 файлов `483_142_745` B, SHA-256 с отказом на 1 байте до компиляции, маршрутизация `onDevice` / `OnDeviceLLMBackend`, `TranscriptionService` без ключа и URL, `attempts == 1`, non-retryable локальные ошибки, защита от подмены на «No internet»
 - [ ] Тесты без сети и без AppKit-зависимостей; компоновка только с TEST_PRODUCTION_SOURCES (спека 33)
+
+---
+
+## Новые сущности / New Entities
+
+| Сущность | Раздел |
+|---|---|
+| `Tests/GigaAMTests.swift`, `enum GigaAMTests` (14 тестов), вызов `GigaAMTests.run()` в `TestMain` `[new]` | §1.1, §12b |
+| тестовый двойник `MockGigaAMBackend: GigaAMCoreMLBackend` (private в `GigaAMTests.swift`) `[new]` | §12b |
+| `static func GigaAMMelExtractor.hzToMelHTK(_ hz: Double) -> Double`, `static func GigaAMMelExtractor.melToHzHTK(_ mel: Double) -> Double` `[new]` (тест 4) | §12b |
+| проверяемые продакшн-сущности: `GigaAMModelCatalog`, `GigaAMArtifactFile`, `GigaAMComputeMode`, `GigaAMMelExtractor`, `GigaAMMelFeatures`, `GigaAMTokenizer`, `GigaAMCoreMLBackend`, `GigaAMTranscriber`, `GigaAMModelManager` `[new]` | §12b, §13 |
+| `AIProvider.onDevice`, `OnDeviceLLMBackend`, обязательный параметр `onDeviceLLMBackend` у `skipsLLMCleanup`, `TranscriptionError.local*`, `isLocalModelError`, `transcriptionAttempts(forModel:)`, `effectiveTimeoutSeconds(forModel:configuredSeconds:)`, `timeoutError(forModel:timeoutSeconds:)` `[new]` | §8d, §12b |

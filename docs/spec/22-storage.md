@@ -1,6 +1,6 @@
 # Спецификация 22 — Хранилища: настройки, история пайплайна (Core Data), экспорт кейса, flag-файл записи
 
-Референс: `Sources/KeychainStorage.swift` (тип `AppSettingsStorage`), `Sources/PipelineHistoryStore.swift`, `Sources/PipelineHistoryItem.swift`, `Sources/TestCaseExporter.swift`, `Sources/AppState.swift` (пути аудио, flag-файл, resolved-ключи), `Sources/AppName.swift`.
+Референс: `Sources/KeychainStorage.swift` (тип `AppSettingsStorage`), `Sources/PipelineHistoryStore.swift`, `Sources/PipelineHistoryItem.swift`, `Sources/TestCaseExporter.swift`, `Sources/AppState.swift` (пути аудио, flag-файл, resolved-ключи), `Sources/AppName.swift`, `Sources/GigaAMModelManager.swift` `[new]` (каталог локальной модели, §4a).
 
 Базовая папка данных: `<Application Support>/<AppName>/`, где `AppName = Bundle.main.object(forInfoDictionaryKey: "CFBundleName") ?? "OmniFlow"` (см. `00-architecture.md` / `01-contracts.md`). Dev-сборка получает собственную папку за счёт иного `CFBundleName`.
 
@@ -251,6 +251,116 @@ omniflow-case-<timestamp>.zip
 
 ---
 
+## 4a. Каталог локальной модели GigaAM-v4 (`GigaAMModelManager`) `[new]`
+
+Решение — ADR-0012; контракты `GigaAMModelManager`, `GigaAMModelState`,
+`GigaAMArtifactFile`, `GigaAMModelCatalog` `[new]` — спека 01 §4.8.
+
+### 4a.1 Расположение
+
+```
+<Application Support>/<AppName>/Models/gigaam-v4-e2e-rnnt/   ← GigaAMModelManager.defaultModelDirectory() [new]
+  Compiled/
+    GigaAMv4Encoder.mlmodelc/
+    GigaAMv4DecoderStep.mlmodelc/
+    GigaAMv4JointStep.mlmodelc/
+  tokens.json
+  model_info.json
+  install_receipt.json
+  .staging-<uuid>/        ← только на время установки, удаляется всегда
+```
+
+Каталог создаётся лениво (`createDirectory(withIntermediateDirectories: true)`).
+Dev-сборка получает собственную копию за счёт иного `CFBundleName`. Веса не
+входят в бандл и в историю/экспорт кейса (§3).
+
+### 4a.2 Манифест ревизии (`GigaAMModelCatalog.artifacts`) `[new]`
+
+Источник: `https://huggingface.co/smkrv/gigaam-v4-e2e-rnnt-coreml/resolve/4501b92b55f6a6d22adc2bbd3f58491b999e0d32/`
++ `relativePath` (HTTPS GET, без заголовков авторизации и пользовательских данных).
+Ровно **11 файлов**, суммарно **`483_142_745` байт** (`GigaAMModelCatalog.totalByteCount`):
+
+| # | `relativePath` | Байт | SHA-256 |
+|---|---|---|---|
+| 1 | `model_info.json` | `1252` | `0d50456641f456c447b8923a02113ebe737c3914744a1946fc8ecb2a1b9ce854` |
+| 2 | `tokens.json` | `9038` | `378b4f20614bff4a70560d1b2b434a78a4d2e38dca24b4a80d8765149acf061d` |
+| 3 | `GigaAMv4Encoder.mlpackage/Manifest.json` | `617` | `0630272118ee26be7fcdc12f25ee31ad03b9ed736fccef2ace635fb176894a00` |
+| 4 | `GigaAMv4Encoder.mlpackage/Data/com.apple.CoreML/model.mlmodel` | `1192895` | `8a7ccad1d408d7bd0abf1cb33ea4230cb42e5907792f63e1a82f87f5f2dcc695` |
+| 5 | `GigaAMv4Encoder.mlpackage/Data/com.apple.CoreML/weights/weight.bin` | `474624576` | `4b603bf7fd65eb51f271b4104afcf6345ec6f3c46fc559cb4551a9cd4e9fd6f8` |
+| 6 | `GigaAMv4DecoderStep.mlpackage/Manifest.json` | `617` | `17318ef018cd07c2f0e3846df372cb71ffb26428e3900a011372ab292b843395` |
+| 7 | `GigaAMv4DecoderStep.mlpackage/Data/com.apple.CoreML/model.mlmodel` | `4952` | `6c38066ce00c07e8f7b09204b62dfd0a7a377d59d1c98b8a8bba3791951c9e4b` |
+| 8 | `GigaAMv4DecoderStep.mlpackage/Data/com.apple.CoreML/weights/weight.bin` | `4594240` | `b31da45fb56c79e1b9cb2d39ff63ef907e8eb8d554f21f5506e9bf8ed8f24b46` |
+| 9 | `GigaAMv4JointStep.mlpackage/Manifest.json` | `617` | `1ae2246d802402d8edff4c3e9c0afe697f3b8e24c54d1c90287ecd7bd84c1cf0` |
+| 10 | `GigaAMv4JointStep.mlpackage/Data/com.apple.CoreML/model.mlmodel` | `2133` | `37ba1347756fa1c3f248b8eb8490ac05f7b07b1c3852aa4d5ba6d859867054a2` |
+| 11 | `GigaAMv4JointStep.mlpackage/Data/com.apple.CoreML/weights/weight.bin` | `2711808` | `504e10d0822ad73a34702686a08dca7851a3cced785a986521377a12042846dd` |
+
+> [!NOTE]
+> Сверка манифеста (2026-12-04): все 11 артефактов на ревизии
+> `4501b92b55f6a6d22adc2bbd3f58491b999e0d32` проверены через Hugging Face API:
+> LFS-объекты (6 файлов: #4, #5, #7, #8, #10, #11 — три `model.mlmodel` и три
+> `weight.bin`) — по `lfs.oid` (SHA-256 содержимого) и `size`, обычные файлы
+> (5 файлов: #1, #2, #3, #6, #9 — `model_info.json`, `tokens.json`, три
+> `Manifest.json`) — прямым пересчётом SHA-256 скачанного содержимого. В строках
+> #5 и #7 исправлены опечатки исходного описания задачи (ADR-0012, «Последствия»).
+
+### 4a.3 Установка (`startDownload()` → `installVerifiedArtifacts`) `[new]`
+
+Запускается только кнопкой пользователя (Settings → AI Provider или Setup, спека
+30 §6.4, §7.1). Состояния `GigaAMModelState` `[new]` публикуются на main queue.
+
+1. `state = .downloading(progress: 0)`; создаётся `.staging-<uuid>` (`UUID().uuidString`)
+   внутри каталога модели.
+2. 11 файлов скачиваются последовательно (`URLSession` download task) в
+   `.staging-<uuid>/<relativePath>` с сохранением структуры `.mlpackage`; прогресс =
+   скачанные байты / `483_142_745`. HTTP-статус ≠ 200 или ошибка транспорта →
+   `state = .failed("Download failed. Check your connection and try again.")`,
+   staging удаляется.
+3. `state = .verifying`; `verifyArtifact(_:at:)` `[new]` для **всех 11** файлов:
+   точное совпадение размера (`FileManager.attributesOfItem`, `.size`) и
+   `CryptoKit.SHA256` (потоково, блоками по 1 МБ, без загрузки 474 МБ в память;
+   hex в нижнем регистре). Любое расхождение (в том числе 1 байт) →
+   `TranscriptionError.localModelInvalid("checksum mismatch for <relativePath>")`,
+   установка прерывается **до любого вызова `MLModel.compileModel(at:)`**,
+   staging удаляется, `state = .failed(...)`.
+4. `state = .compiling`; три `.mlpackage` компилируются `MLModel.compileModel(at:)`
+   (в тестах — инъектируемый `compileModel: (URL) throws -> URL`), результат
+   перемещается в `Compiled/<name>.mlmodelc` (замена старой копии через
+   `replaceItemAt`); `tokens.json` и `model_info.json` копируются в корень каталога.
+   Шаги 3–4 целиком выполняет статический
+   `installVerifiedArtifacts(stagingDirectory:modelDirectory:artifacts:compileModel:)`
+   `[new]` (детерминированно тестируется на синтетических файлах, спека 32
+   §12b); шаги 5–7 — `startDownload()`.
+5. Проверка загрузкой: `MLModel(contentsOf:configuration:)` (`.cpuOnly`) для всех
+   трёх `.mlmodelc` и `GigaAMTokenizer(contentsOf:)` `[new]`; ошибка →
+   `.localModelInvalid(...)`, `Compiled/` и скопированные JSON удаляются.
+6. Запись `install_receipt.json` (atomic):
+   ```json
+   {
+     "modelID": "gigaam-v4-e2e-rnnt",
+     "revision": "4501b92b55f6a6d22adc2bbd3f58491b999e0d32",
+     "totalByteCount": 483142745,
+     "installedAt": "<ISO 8601 UTC>",
+     "artifacts": [{"path": "<relativePath>", "sha256": "<hex>"}]
+   }
+   ```
+   (`artifacts` — все 11 записей в порядке §4a.2).
+7. Удаление `.staging-<uuid>` вместе с исходными `.mlpackage`; `state = .ready`.
+
+### 4a.4 Состояние, отмена, удаление `[new]`
+
+- `refreshState()` (init и показ UI): `.ready`, если `install_receipt.json` читается,
+  `revision` и `modelID` совпадают с каталогом и существуют 3 `.mlmodelc` +
+  `tokens.json`; иначе `.notInstalled`. Оставшиеся от прерванной установки
+  `.staging-*` удаляются.
+- `cancelDownload()`: отмена текущей загрузки, удаление staging,
+  `state = .notInstalled`.
+- `deleteModel()`: `GigaAMModelRuntime.shared.unload()` `[new]`, затем удаление всего
+  каталога `gigaam-v4-e2e-rnnt/`, `state = .notInstalled`.
+- Диск: ~483 МБ скачивания + скомпилированные `.mlmodelc`; на пике установки
+  ~1 ГБ. Логи менеджера — статичные сообщения без путей пользователя.
+
+---
+
 ## 5. Чек-лист «что должно получиться в коде»
 
 - [ ] `.settings` — JSON-словарь `[String:String]` в `<AppSupport>/<AppName>/`, atomic write, chmod 0600; битый файл трактуется как пустой.
@@ -261,3 +371,18 @@ omniflow-case-<timestamp>.zip
 - [ ] Лимит 20 записей, trim по `timestamp` desc, вытесненные WAV удаляются с диска; аудио в `<AppSupport>/<AppName>/audio/<UUID>.wav`.
 - [ ] Экспорт: NSSavePanel (`omniflow-case-<ISO с заменой:>-.zip`), ZIP из case.json + screenshot.jpg/png + WAV; case.json — схема из 3.3; сборка `/usr/bin/zip -r` через Process, код возврата → `.zipFailed`; replace/move на место назначения.
 - [ ] `is-recording`: путь `<AppSupport>/<AppName>/is-recording`, содержимое — Unix timestamp старта, запись/снятие на serial-очереди, ошибки глушатся.
+- [ ] `[new]` GigaAM-v4: каталог `<Application Support>/<AppName>/Models/gigaam-v4-e2e-rnnt/`; 11 файлов §4a.2 (`483_142_745` B) в `.staging-<uuid>`; размер + SHA-256 всех файлов строго до `MLModel.compileModel(at:)`; `Compiled/*.mlmodelc` + `tokens.json` + `model_info.json` + `install_receipt.json`; staging и исходные `.mlpackage` удаляются; `deleteModel()` выгружает runtime и стирает каталог.
+
+---
+
+## Новые сущности / New Entities
+
+| Сущность | Раздел |
+|---|---|
+| `Sources/GigaAMModelManager.swift`: `final class GigaAMModelManager` (`defaultModelDirectory()`, `startDownload()`, `cancelDownload()`, `deleteModel()`, `refreshState()`, `verifyArtifact(_:at:)`, `installVerifiedArtifacts(stagingDirectory:modelDirectory:artifacts:compileModel:)`) `[new]` | §4a |
+| `enum GigaAMModelState` (`notInstalled`, `downloading(progress:)`, `verifying`, `compiling`, `ready`, `failed(String)`) `[new]` | §4a.3, §4a.4 |
+| `GigaAMModelCatalog.artifacts` / `totalByteCount` / `revision`, `struct GigaAMArtifactFile` `[new]` | §4a.2 |
+| `GigaAMTokenizer(contentsOf:)` `[new]` | §4a.3 |
+| `GigaAMModelRuntime.shared.unload()` `[new]` | §4a.4 |
+| `TranscriptionError.localModelInvalid(String)` `[new]` | §4a.3 |
+| Файлы `install_receipt.json`, `.staging-<uuid>`, `Compiled/*.mlmodelc` `[new]` | §4a.1 |

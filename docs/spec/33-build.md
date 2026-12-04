@@ -53,7 +53,7 @@ Dev-иконка — «hammer-on-waveform», чтобы в доке отлича
 `AppIcon-Source.png`, `AppIcon.icns`, `dmg-background.tiff` (+ png/@2x
 исходники), `demo.gif`.
 
-### TEST_PRODUCTION_SOURCES — точный список (27 файлов)
+### TEST_PRODUCTION_SOURCES — точный список (32 файла)
 
 Компиляция тестов тянет **только** эти продакшн-файлы (UI/AppKit-слой в тесты
 не входит):
@@ -66,6 +66,11 @@ Sources/AppSettingsDefaults.swift
 Sources/GeminiLiveTranscription.swift
 Sources/GeminiLiveTranscriptionService.swift
 Sources/GeminiTranscription.swift
+Sources/GigaAMMelExtractor.swift        [new]
+Sources/GigaAMModelCatalog.swift        [new]
+Sources/GigaAMModelManager.swift        [new]
+Sources/GigaAMTokenizer.swift           [new]
+Sources/GigaAMTranscriber.swift         [new]
 Sources/LLMAPITransport.swift
 Sources/LLMCooldownManager.swift
 Sources/LiveAudioLevelNormalizer.swift
@@ -91,10 +96,15 @@ Sources/ShortcutCore/ShortcutValidation.swift
 (`UpdateManager.swift` исключён из тестовой компоновки — он тянет AppKit ради
 одного `SemanticVersion`, а `SemanticVersion` давно живёт в отдельном файле;
 `PostProcessingService`/`LiveAudioLevelNormalizer`/`AppSettingsDefaults`
-добавлены сюитами аудита A.)
+добавлены сюитами аудита A; пять файлов `GigaAM*.swift` `[new]` добавлены
+сюитом `GigaAMTests` (ADR-0012): они импортируют только `Foundation`, `CoreML`,
+`Accelerate`, `AVFoundation`, `CryptoKit`, `Combine` — без AppKit/SwiftUI. `AIProvider.swift`
+и `TranscriptionService.swift` ссылаются на `GigaAMModelCatalog` / `GigaAMModelRuntime`, поэтому
+без этих файлов тестовая сборка не линкуется. Порядок списка — как в
+`Makefile` (алфавитно, `ShortcutCore/` в конце); маркер `[new]` — только в спеке.)
 
-`TEST_SOURCES = $(shell find Tests -name '*.swift' | LC_ALL=C sort)` (22 файла,
-спека 32).
+`TEST_SOURCES = $(shell find Tests -name '*.swift' | LC_ALL=C sort)` (23 файла,
+включая `Tests/GigaAMTests.swift` `[new]`; спека 32).
 
 ---
 
@@ -223,6 +233,14 @@ codesign --force --options runtime --sign "$(CODESIGN_IDENTITY)" \
 никаких entitlements на accessibility/screen-recording (это TCC-разрешения,
 не entitlements — фиксировать, чтобы не «чинили» не туда).
 
+`[new]` Локальная модель GigaAM-v4 (ADR-0012) entitlements **не добавляет**:
+CoreML-инференс и `MLModel.compileModel(at:)` работают под Hardened Runtime без ключей,
+скачивание весов в не-sandboxed приложении не требует
+`com.apple.security.network.client`. После сборки `OmniFlow.entitlements` по-прежнему
+содержит только `com.apple.security.device.audio-input`. Universal-сборка
+(`make ARCH=universal CODESIGN_IDENTITY=-`) обязана компилировать `GigaAM*.swift` для
+`arm64` и `x86_64` (Swift-тип `Float16` не используется, спека 01 §10 п. 7).
+
 ---
 
 ## 5. Info.plist (базовый, до пропатчивания)
@@ -274,12 +292,22 @@ codesign --force --options runtime --sign "$(CODESIGN_IDENTITY)" \
 
 - [ ] Переменные: APP_NAME ?= OmniFlow Dev, BUNDLE_ID ?= com.nick8cyber.omniflow.dev, CODESIGN_IDENTITY ?= OmniFlow Dev, ARCH ?= uname -m; экранирование пробела в пути цели
 - [ ] SOURCES = find Sources -name '*.swift' | LC_ALL=C sort
-- [ ] TEST_PRODUCTION_SOURCES — ровно 27 файлов из §1 (без UI-слоя)
+- [ ] TEST_PRODUCTION_SOURCES — ровно 32 файла из §1 (без UI-слоя; включая 5 файлов `GigaAM*.swift` `[new]`); TEST_SOURCES — 23 файла (`Tests/GigaAMTests.swift` `[new]`)
 - [ ] all: swiftc -parse-as-library -target <arch>-apple-macosx13.0; universal = arm64 + x86_64 + lipo
 - [ ] Бандл: Contents/MacOS + Contents/Resources/AppIcon.icns; plutil -replace: CFBundleName/DisplayName/Executable/Identifier + 3 usage-описания с $(APP_NAME)
 - [ ] codesign --force --options runtime --sign identity --entitlements OmniFlow.entitlements
 - [ ] check = typecheck (-warnings-as-errors) + test (сборка раннера + запуск) + validate (plutil -lint, bash -n, ruby YAML)
 - [ ] icon: sips 10 размеров → iconutil -c icns; выбор dev/stable иконки по APP_NAME
 - [ ] dmg: staging + Finder-alias /Applications + create-dmg (параметры §3.3); codesign-dmg; notarize = notarytool + stapler
-- [ ] Entitlements: только com.apple.security.device.audio-input = true
+- [ ] Entitlements: только com.apple.security.device.audio-input = true (локальная модель `[new]` новых ключей не добавляет)
+- [ ] `[new]` `make ARCH=universal CODESIGN_IDENTITY=-` — exit 0, бинарник `arm64` + `x86_64` (`lipo -archs`), веса GigaAM в бандл не копируются
 - [ ] Info.plist: все ключи §5, LSUIElement, LSMinimumSystemVersion 13.0, CFBundleVersion == CFBundleShortVersionString; OmniFlowBuildTag добавляет CI
+
+---
+
+## Новые сущности / New Entities
+
+| Сущность | Раздел |
+|---|---|
+| `Sources/GigaAMMelExtractor.swift`, `Sources/GigaAMModelCatalog.swift`, `Sources/GigaAMModelManager.swift`, `Sources/GigaAMTokenizer.swift`, `Sources/GigaAMTranscriber.swift` в `TEST_PRODUCTION_SOURCES` `[new]` | §1 |
+| `Tests/GigaAMTests.swift` в `TEST_SOURCES` `[new]` | §1 |

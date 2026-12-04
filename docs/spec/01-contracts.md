@@ -26,7 +26,9 @@
   `private let <name>Log = OSLog(subsystem: "com.nick8cyber.omniflow", category: "...")`.
   Категории: `"Recording"` (AppState, AudioRecorder), `"Transcription"`
   (TranscriptionService, TranscriptTextCore), `"RealtimeTranscription"`,
-  `"GeminiLiveTranscription"`, `"Shortcuts"`. Рядом с `os_log` допустим `print` для
+  `"GeminiLiveTranscription"`, `"Shortcuts"`, `"LocalTranscription"` `[new]` (GigaAM-v4:
+  только статичные сообщения, размеры и длительности, без текста и путей).
+  Рядом с `os_log` допустим `print` для
   history-store диагностики.
 - Ошибки: `enum … : LocalizedError` c `errorDescription` (тексты — в 00-architecture).
 - UserDefaults-ключи — магические строки в коде; их полный реестр в 00-architecture §2.2.
@@ -68,6 +70,11 @@ Sources/
   GeminiTranscription.swift
   GeminiLiveTranscription.swift
   GeminiLiveTranscriptionService.swift
+  GigaAMModelCatalog.swift           # [new] каталог/манифест/константы GigaAM-v4 (спека 10 §8, 22 §4a)
+  GigaAMMelExtractor.swift           # [new] WAV → log-mel [1, 64, 2999] (спека 10 §8.3)
+  GigaAMTokenizer.swift              # [new] tokens.json → текст (спека 10 §8.6)
+  GigaAMTranscriber.swift            # [new] CoreML-бэкенд, жадный RNN-T, runtime-actor (спека 10 §8.4–8.7)
+  GigaAMModelManager.swift           # [new] скачивание + SHA-256 + компиляция (спека 22 §4a)
   RealtimeTranscriptionService.swift
   RealtimeTranscriptBackend.swift
   PostProcessingService.swift
@@ -101,6 +108,7 @@ Tests/                               # свой мини-раннер, НЕ XCTe
   AppSettingsDefaultsTests.swift
   GeminiLiveTranscriptionTests.swift
   GeminiTranscriptionTests.swift
+  GigaAMTests.swift                  # [new] детерминированные тесты GigaAM без сети и весов (спека 32 §12b)
   LLMCooldownManagerTests.swift
   LiveAudioLevelNormalizerTests.swift
   LiveFinishDecisionTests.swift
@@ -140,15 +148,46 @@ struct VoiceMacro: Codable, Identifiable, Equatable {
     var payload: String
 }
 
-/// Развилка провайдера (Sources/AIProvider.swift, спека 10 §1.1)
+/// Развилка провайдера (Sources/AIProvider.swift, спека 10 §1.1, ADR-0006/0012)
 enum AIProvider: String, CaseIterable, Identifiable {
     case gemini, openAICompatible
-    func skipsLLMCleanup(geminiTranscriptionMode: GeminiTranscriptionMode) -> Bool
-                                     // true только у .gemini + режим smart
+    case onDevice                    // [new] rawValue "onDevice"
+    var title: String                // onDevice [new]: "On-Device (GigaAM-v4)"
+    var subtitle: String             // onDevice [new]: "Local Russian & English speech recognition on Mac — no API key required"
+    var sfSymbol: String             // onDevice [new]: "waveform.and.mic"
+    func skipsLLMCleanup(geminiTranscriptionMode: GeminiTranscriptionMode,
+                         onDeviceLLMBackend: OnDeviceLLMBackend) -> Bool
+                                     // параметр onDeviceLLMBackend [new] — БЕЗ значения
+                                     // по умолчанию: компилятор обязан заставить обновить
+                                     // все вызовы (Sources/AppState.swift:1383, 1613, 1640,
+                                     // 2722 → onDeviceLLMBackend: onDeviceLLMBackend;
+                                     // Tests/AIProviderTests.swift → явное значение);
+                                     // true у .gemini + smart ИЛИ .onDevice + .none
+    func hasLLMBackend(onDeviceLLMBackend: OnDeviceLLMBackend) -> Bool   // [new]
+                                     // false только у .onDevice + .none
+    static let onDeviceBatchModel: String   // [new] = GigaAMModelCatalog.modelID = "gigaam-v4-e2e-rnnt"
     static func migrate(stored: String?, transcriptionModel: String) -> AIProvider
+                                     // stored "onDevice" → .onDevice [new]; nil + GigaAM-модель → .onDevice [new]
     static func adjustedBatchModel(current: String, provider: AIProvider) -> String
+                                     // .onDevice [new] → onDeviceBatchModel; GigaAM-модель при уходе с .onDevice
+                                     // → geminiBatchModel / openAIBatchModel
+    static func adjustedLLMModel(current: String, provider: AIProvider, fallback: String) -> String
+                                     // .onDevice [new] → current без изменений
     static func adjustedLiveModel(current: String, provider: AIProvider) -> String
+                                     // .onDevice [new] → "" (стриминг не используется)
 }
+
+/// Опциональный LLM-бэкенд локального режима (Sources/AIProvider.swift, ADR-0012)
+enum OnDeviceLLMBackend: String, CaseIterable, Identifiable {   // [new]
+    case none, gemini, openAICompatible
+    static let storageKey = "on_device_llm_backend"
+    var id: String { rawValue }
+    var title: String                // "None (100% on-device)" | "Google Gemini" | "Groq / OpenAI-compatible"
+    var llmProvider: AIProvider? { get }   // [new] none → nil, gemini → .gemini, openAICompatible → .openAICompatible
+}
+// В опциональном контексте писать `OnDeviceLLMBackend.none` явно: сравнение
+// `OnDeviceLLMBackend?` с голым `.none` даёт предупреждение, а сборка идёт с
+// -warnings-as-errors.
 
 struct PrecomputedMacro {
     let original: VoiceMacro
@@ -242,6 +281,22 @@ final class AppState: ObservableObject, @unchecked Sendable {
         contextScreenshotMaxDimension: Int) -> AppContextService
     func makeAppContextService() -> AppContextService
     func makeTranscriptionService() throws -> TranscriptionService
+                                     // передаёт geminiTranscriptionMode и gigaAMComputeMode [new]
+
+    // MARK: Провайдер и локальная модель (ADR-0006/0012)
+    @Published var aiProvider: AIProvider                  // "ai_provider"
+    @Published var onDeviceLLMBackend: OnDeviceLLMBackend  // [new] "on_device_llm_backend", дефолт .none
+    @Published var gigaAMComputeMode: GigaAMComputeMode    // [new] "gigaam_compute_mode", дефолт .cpuExact
+    let gigaAMModelManager: GigaAMModelManager             // [new] состояние установки весов
+    func setAIProvider(_ provider: AIProvider)             // уход с .onDevice → GigaAMModelRuntime.shared.unload() [new]
+    func refreshAvailableModels()                          // .onDevice + .none → [] без сети [new]
+    var resolvedLLMBaseURL: String { get }
+    static func resolveLLMBaseURL(provider: AIProvider, apiBaseURL: String) -> String
+    static func resolveLLMAPIKey(provider: AIProvider, apiBaseURL: String,
+        apiKey: String, transcriptionAPIKey: String) -> String
+                                     // при .onDevice вызываются с provider = onDeviceLLMBackend.llmProvider [new]
+    static func formattedTranscriptionError(_ error: Error) -> String
+                                     // локальные ошибки — как есть, до эвристик [new]
 
     // MARK: История
     func clearPipelineHistory()
@@ -308,8 +363,12 @@ final class AppState: ObservableObject, @unchecked Sendable {
 private func processTranscript(_ rawTranscript: String, intent: SessionIntent,
     context: AppContext, postProcessingService: PostProcessingService,
     customVocabulary: String, customSystemPrompt: String,
-    outputLanguage: String = "", preserveExactWording: Bool)
+    outputLanguage: String = "", preserveExactWording: Bool, skipsLLMCleanup: Bool)
     async -> (finalTranscript: String, outcome: TranscriptProcessingOutcome, prompt: String)
+
+private static func sessionNeedsLLMContext(intent: SessionIntent,
+    preserveExactWording: Bool, skipsLLMCleanup: Bool, outputLanguage: String,
+    hasLLMBackend: Bool) -> Bool     // параметр hasLLMBackend [new]: false → false
 
 private static func resolveRawTranscript(realtimeService: (any RealtimeTranscriptBackend)?,
     fileService: TranscriptionService, fileURL: URL) async throws -> String
@@ -320,14 +379,15 @@ private static func parseTranscriptCommands(from transcript: String,
 private static func statusMessage(for outcome: TranscriptProcessingOutcome,
     parsedTranscript: TranscriptCommandParsingResult, isRetry: Bool = false) -> String
 
-private func formattedTranscriptionError(_ error: Error) -> String
+static func formattedTranscriptionError(_ error: Error) -> String   // см. §2.2
 private static func urlErrorCode(in error: Error) -> URLError.Code?   // глубина 8
 private func formattedRecordingStartError(_ error: Error) -> String
 ```
 
 `private enum TranscriptProcessingOutcome` с кейсами
 `skippedEmptyRawTranscript`, `voiceMacro(command: String)`, `postProcessingSucceeded`,
-`postProcessingFailedFallback`, `preservedExactWording`,
+`postProcessingFailedFallback`, `postProcessingSkippedCooldown`, `builtInProviderCleanup`,
+`preservedExactWording`,
 `preservedExactWordingTranslated`, `preservedExactWordingTranslationFailedFallback`,
 `commandModeSucceeded(invocation: CommandInvocation)`,
 `commandModeFailedFallback(invocation: CommandInvocation)` и методом
@@ -413,8 +473,25 @@ class TranscriptionService {
          baseURL: String = "https://api.groq.com/openai/v1",
          transcriptionModel: String = "whisper-large-v3",
          language: String? = nil,
-         customVocabulary: String = "") throws        // throws invalidBaseURL
+         customVocabulary: String = "",
+         geminiTranscriptionMode: GeminiTranscriptionMode = .smart,
+         gigaAMComputeMode: GigaAMComputeMode = .cpuExact) throws
+                                     // параметр gigaAMComputeMode [new];
+                                     // throws invalidBaseURL — кроме GigaAM-модели [new]:
+                                     // при GigaAMModelCatalog.handlesModel(model) baseURL/apiKey не проверяются
     func transcribe(fileURL: URL) async throws -> String
+    static let transcriptionAttempts: Int                                  // 3
+    static func transcriptionAttempts(forModel model: String) -> Int       // [new] GigaAM → 1, иначе 3
+    static func effectiveTimeoutSeconds(forModel model: String,
+                                        configuredSeconds: TimeInterval) -> TimeInterval
+                                     // [new] GigaAM → max(configured, 60), иначе configured
+    static func timeoutError(forModel model: String,
+                             timeoutSeconds: TimeInterval) -> TranscriptionError
+                                     // [new] GigaAM → .localInferenceFailed("Transcription timed out — try again."),
+                                     // иначе .transcriptionTimedOut(timeoutSeconds)
+    static func transcribeWithRetries(attempts: Int = transcriptionAttempts,
+        operation: () async throws -> String) async throws -> String
+    static func isRetryableTranscriptionError(_ error: Error) -> Bool      // локальные ошибки → false [new]
     static func responseFormat(forModel model: String) -> String
     static func validateAPIKey(_ key: String,
         baseURL: String = "https://api.groq.com/openai/v1") async -> ValidateOutcome
@@ -440,16 +517,27 @@ enum TranscriptionError: LocalizedError {
     case audioPreparationFailed(String)
     case emptyTranscript        // «The provider returned an empty transcript.» — пустой вывод; transient для retry
     case httpStatus(Int, String)// статус + сообщение; retry-политика видит код: ≥500 — transient, 429/4xx — fail fast
+    case localModelNotInstalled          // [new] веса GigaAM-v4 не установлены; non-retryable
+    case localModelInvalid(String)       // [new] битые/чужие артефакты, tokens.json ≠ 1024; non-retryable
+    case localInferenceFailed(String)    // [new] ошибка CoreML-инференса/формы тензора; non-retryable
     var errorDescription: String? { get }
+    var isLocalModelError: Bool { get }  // [new] true только для трёх локальных кейсов
 }
 ```
+
+Тексты локальных ошибок — спека 10 §3.9 (без слов `"offline"` / `"network"`);
+`AppState.formattedTranscriptionError` возвращает их без подмены (00 §2.10)
+по признаку `isLocalModelError` `[new]` — чистая часть контракта, проверяемая
+тестами без AppKit (`AppState.swift` в тестовую компоновку не входит).
+Таймаут локальной модели — тоже локальная ошибка
+(`timeoutError(forModel:timeoutSeconds:)` `[new]`), поэтому `NetworkMonitor.isOnline`
+для неё не читается и она не превращается в `"No internet — check connection"`.
 
 Контракт retry-политики (спека 10 §3.3): **обе** HTTP-ветки (`processBatchResponse`
 и `transcribeWithGemini`) обязаны бросать `.httpStatus` — статус, зашитый в строку
 (`.submissionFailed`/`.transcriptionFailed`), невидим классификатору и приводит к
 ретраю 429 против того же поминутного токен-лимита (провайдер unmetered, лимит
 20k токенов/мин).
-```
 
 ### 4.2 `TranscriptTextCore.swift`
 
@@ -557,6 +645,160 @@ final class GeminiLiveTranscriptionService: RealtimeTranscriptBackend {
     }
     init(config: Configuration, session: URLSession = .shared)
     // protocol methods
+}
+```
+
+### 4.8 Локальная модель GigaAM-v4 (`Sources/GigaAM*.swift`) `[new]`
+
+Все пять файлов `[new]` входят в `TEST_PRODUCTION_SOURCES` (спека 33 §1) и не
+импортируют AppKit/SwiftUI. Поведение — спека 10 §8, хранилище — спека 22 §4a.
+
+```swift
+// Sources/GigaAMModelCatalog.swift [new] — import Foundation, CoreML
+struct GigaAMArtifactFile: Equatable {                       // [new]
+    let relativePath: String   // путь внутри ревизии, напр. "GigaAMv4Encoder.mlpackage/Manifest.json"
+    let byteCount: Int64       // точный размер
+    let sha256: String         // 64 hex, нижний регистр
+    var remoteURL: URL { get } // GigaAMModelCatalog.baseDownloadURL + relativePath
+}
+
+enum GigaAMModelCatalog {                                    // [new]
+    static let modelID = "gigaam-v4-e2e-rnnt"
+    static let revision = "4501b92b55f6a6d22adc2bbd3f58491b999e0d32"
+    static let baseDownloadURL: URL   // https://huggingface.co/smkrv/gigaam-v4-e2e-rnnt-coreml/resolve/<revision>/
+    static let artifacts: [GigaAMArtifactFile]   // ровно 11, порядок и значения — спека 22 §4a
+    static let totalByteCount: Int64 = 483_142_745
+    static let compiledModelNames = ["GigaAMv4Encoder", "GigaAMv4DecoderStep", "GigaAMv4JointStep"]
+    // mel front-end (спека 10 §8.3)
+    static let sampleRate = 16_000
+    static let nFFT = 320
+    static let nFreqs = 161
+    static let winLength = 320
+    static let hopLength = 160
+    static let melBins = 64
+    static let maxWindowSamples = 480_000
+    static let maxMelFrames = 2999
+    // нарезка (спека 10 §8.2)
+    static let silenceSearchOffset = 400_000
+    static let silenceWindowSamples = 1600
+    static let silenceHopSamples = 800
+    // RNN-T (спека 10 §8.5)
+    static let maxEncodedFrames = 750
+    static let blankID = 1024
+    static let vocabSize = 1024
+    static let numClasses = 1025
+    static let predHidden = 320
+    static let encHidden = 768
+    static let maxSymbolsPerStep = 10
+    // runtime
+    static let idleUnloadSeconds: TimeInterval = 300
+    static let minimumTimeoutSeconds: TimeInterval = 60
+    static func handlesModel(_ model: String) -> Bool   // trim + caseInsensitive == modelID
+}
+
+enum GigaAMComputeMode: String, CaseIterable, Identifiable {  // [new]
+    case cpuExact, neuralEngine
+    static let storageKey = "gigaam_compute_mode"
+    var id: String { rawValue }
+    var title: String                        // "CPU (exact)" | "Neural Engine (faster)"
+    var encoderComputeUnits: MLComputeUnits  // .cpuOnly | .cpuAndNeuralEngine
+    var headComputeUnits: MLComputeUnits     // всегда .cpuOnly (DecoderStep + JointStep)
+}
+
+// Sources/GigaAMMelExtractor.swift [new] — import Foundation, AVFoundation, Accelerate, CoreML
+struct GigaAMMelFeatures {                   // [new]
+    let features: MLMultiArray               // Float32 [1, 64, 2999]; хвост melFrames..<2999 = 0
+    let length: MLMultiArray                 // Int32 [1] = melFrames
+    let melFrames: Int                       // 0...2999
+}
+
+enum GigaAMMelExtractor {                    // [new]
+    static func loadSamples(from fileURL: URL) throws -> [Float]
+                                     // 16 kHz mono Float32 [-1, 1); ошибка → TranscriptionError.audioPreparationFailed
+    static func chunkRanges(for samples: [Float]) -> [Range<Int>]
+                                     // count ≤ 480_000 → [0..<count]; иначе silence valley
+    static func melFrameCount(sampleCount: Int) -> Int
+                                     // < 320 → 0; иначе min(2999, (count - 320) / 160 + 1)
+    static func periodicHannWindow() -> [Float]                            // 320 отсчётов
+    static func hzToMelHTK(_ hz: Double) -> Double                         // [new] 2595 · log10(1 + hz / 700)
+    static func melToHzHTK(_ mel: Double) -> Double                        // [new] 700 · (10^(mel / 2595) − 1)
+    static func htkMelFilterBank() -> [Float]                              // 161 × 64, row-major
+    static func logMelSpectrogram(_ samples: ArraySlice<Float>) -> [Float] // melFrames × 64, row-major
+    static func features(for samples: ArraySlice<Float>) throws -> GigaAMMelFeatures
+}
+
+// Sources/GigaAMTokenizer.swift [new] — import Foundation
+struct GigaAMTokenizer {                     // [new]
+    let pieces: [String]                     // ровно 1024
+    init(pieces: [String]) throws            // count != 1024 → TranscriptionError.localModelInvalid
+    init(contentsOf url: URL) throws         // JSON-массив строк; ошибка → localModelInvalid
+    func decode(_ tokenIDs: [Int]) -> String
+}
+
+// Sources/GigaAMTranscriber.swift [new] — import Foundation, CoreML, Accelerate
+protocol GigaAMCoreMLBackend: AnyObject {    // [new]
+    /// Encoder: `features` [1, 64, 2999] Float32 + `length` [1] Int32
+    /// → `encoded` [1, 768, 750] + `encoded_len` [1].
+    func encode(features: MLMultiArray, length: MLMultiArray) throws
+        -> (encoded: MLMultiArray, encodedLength: Int)
+    /// DecoderStep: `token` [1, 1] Int32, `h_in` / `c_in` [1, 1, 320] Float32
+    /// → `dec_out` [1, 320], `h_out`, `c_out`.
+    func decoderStep(token: Int32, hIn: MLMultiArray, cIn: MLMultiArray) throws
+        -> (decOut: MLMultiArray, hOut: MLMultiArray, cOut: MLMultiArray)
+    /// JointStep: `enc_t` [1, 768], `dec_t` [1, 320] Float32 → `logits` [1, 1025].
+    func joint(encT: MLMultiArray, decT: MLMultiArray) throws -> MLMultiArray
+}
+
+final class LiveGigaAMCoreMLBackend: GigaAMCoreMLBackend {   // [new]
+    init(compiledDirectory: URL, computeMode: GigaAMComputeMode) throws
+                                     // 3 × MLModel(contentsOf:configuration:) из Compiled/*.mlmodelc;
+                                     // нет каталога → localModelNotInstalled, ошибка загрузки → localModelInvalid
+}
+
+enum GigaAMTranscriber {                     // [new]
+    static func validEncodedFrames(melFrames: Int, encodedLength: Int) -> Int
+                                     // max(0, min(750, encodedLength, ((melFrames + 1) / 2 + 1) / 2))
+    static func greedyDecode(features: GigaAMMelFeatures,
+                             backend: GigaAMCoreMLBackend) throws -> [Int]
+    static func transcribe(samples: [Float], backend: GigaAMCoreMLBackend,
+                           tokenizer: GigaAMTokenizer) throws -> String
+    static func float(at indices: [Int], in array: MLMultiArray) throws -> Float   // строго по strides
+    static func argmax(logits: MLMultiArray) throws -> Int                        // ничья → меньший индекс
+}
+
+actor GigaAMModelRuntime {                   // [new]
+    static let shared: GigaAMModelRuntime
+    init(modelDirectory: URL = GigaAMModelManager.defaultModelDirectory(),
+         idleUnloadSeconds: TimeInterval = GigaAMModelCatalog.idleUnloadSeconds)
+    func prewarmIfNeeded(computeMode: GigaAMComputeMode) async
+    func transcribe(fileURL: URL, computeMode: GigaAMComputeMode) async throws -> String
+    func unload()
+}
+
+// Sources/GigaAMModelManager.swift [new] — import Foundation, Combine, CoreML, CryptoKit
+enum GigaAMModelState: Equatable {           // [new]
+    case notInstalled
+    case downloading(progress: Double)       // 0...1 по байтам от totalByteCount
+    case verifying
+    case compiling
+    case ready
+    case failed(String)                      // user-facing, без путей и секретов
+}
+
+final class GigaAMModelManager: ObservableObject {   // [new]
+    @Published private(set) var state: GigaAMModelState   // публикуется на main queue
+    init(modelDirectory: URL = GigaAMModelManager.defaultModelDirectory())
+    static func defaultModelDirectory() -> URL   // <Application Support>/<AppName>/Models/gigaam-v4-e2e-rnnt/
+    func refreshState()
+    func startDownload()
+    func cancelDownload()
+    func deleteModel()
+    static func verifyArtifact(_ artifact: GigaAMArtifactFile, at fileURL: URL) throws
+                                     // размер + SHA-256; расхождение → localModelInvalid
+    static func installVerifiedArtifacts(stagingDirectory: URL, modelDirectory: URL,
+                                         artifacts: [GigaAMArtifactFile],
+                                         compileModel: (URL) throws -> URL) throws
+                                     // verifyArtifact для ВСЕХ artifacts до первого compileModel
 }
 ```
 
@@ -693,7 +935,8 @@ public struct ModelConfiguration {
     //  "qwen/qwen3.6-27b", "groq/compound", "groq/compound-mini"]
     public static let visionModels: [String]          // ["qwen/qwen3.6-27b"]
     public static let transcriptionModels: [String]
-    // ["whisper-large-v3", "whisper-large-v3-turbo", "gemini-3.5-transcribe"]
+    // ["whisper-large-v3", "whisper-large-v3-turbo", "gemini-3.5-transcribe",
+    //  "gigaam-v4-e2e-rnnt"]   // последний элемент [new], ADR-0012
     public static func config(for model: String) -> ModelConfig
     public static func stripThinkTags(_ text: String) -> String
 }
@@ -1231,10 +1474,12 @@ enum AppName {
 | `RunLogView` / `RunLogEntryView` / `PipelineStepView<Content: View>` | `View` | `@EnvironmentObject AppState` (первые два) | History (бывш. Run Log) |
 | `AudioPlayerDelegate` / `AudioPlayerView` / `FlowLayout` | — | — | плеер/чипы History |
 | `DebugSettingsView` | `View` | `@EnvironmentObject AppState` | debug-вкладка (dev only) |
-| `ProviderSettingsFields` → `GeminiProviderFields` / `OpenAIProviderFields` | `View` | `@EnvironmentObject AppState` | условные поля провайдера (Settings + Setup-шит) |
+| `ProviderSettingsFields` → `GeminiProviderFields` / `OpenAIProviderFields` / `OnDeviceProviderFields` `[new]` | `View` | `@EnvironmentObject AppState` | условные поля провайдера (Settings + Setup-шит); `.onDevice` → `OnDeviceProviderFields` |
+| `OnDeviceProviderFields` `[new]` (SettingsShared.swift) | `View` | `@EnvironmentObject AppState`; `let showsModelDescription: Bool` | карточка локальной модели, профиль `gigaam_compute_mode`, пикер `on_device_llm_backend`, LLM-поля бэкенда (спека 30 §6.4) |
+| `GigaAMModelCardContent` `[new]` (SettingsShared.swift) | `View` | `@ObservedObject var manager: GigaAMModelManager` | состояние установки «GigaAM-v4 (~483 MB)»: Download / прогресс + Cancel / Delete / Retry (Settings и Setup) |
 | `MicrophoneOptionRow` / `PermissionStatusRow` / `CooldownWarningView` | `View` | — | общие строки/предупреждения |
 | `SettingsCard` / `FormRow` / `InfoBanner` / `CopyButton` / `EmptyStateView` / `FnAdviceBanner` / `IconChip` (UITheme.swift) | `View` | — | UI-кит |
-| `ProviderCard` / `ProviderCardPair` / `OverlayPreviewCard` / `BrandHeader` (UITheme.swift) | `View` | — | плитки провайдера, превью оверлея, шапка бренда |
+| `ProviderCard` / `ProviderCardPair` / `OverlayPreviewCard` / `BrandHeader` (UITheme.swift) | `View` | — | плитки провайдера (`ProviderCardPair` — вертикальный `VStack(spacing: 10)` на 3 провайдера, ADR-0012), превью оверлея, шапка бренда |
 | `SetupView` | `View` | `@EnvironmentObject AppState`, `@StateObject SetupTestHotkeyHarness`; `init(onComplete: @escaping () -> Void)` | визард из 7 шагов |
 | `SetupProviderSettingsSheet` | `View` (private) | — | лист настроек провайдера |
 | `HowToRow` / `InlineTranscribingDots` | `View` | — | шаги визарда |
@@ -1295,6 +1540,14 @@ final class RecordingOverlayManager {
    (ShortcutBinding, PipelineHistoryItem, VoiceMacro) и persisted JSON.
 6. Все таймауты/задержки/константы — из таблицы 00-architecture §2.1; никаких новых
    «магических чисел».
+7. `[new]` Локальная модель: все константы mel/RNN-T/манифеста живут только в
+   `GigaAMModelCatalog` `[new]`; все чтения/записи `MLMultiArray` (`features`,
+   `encoded`, `logits`, `h`, `c`) идут через `strides` (не предполагать
+   C-contiguous); сетевой код GigaAM — только в `GigaAMModelManager` `[new]`
+   (скачивание весов по кнопке), инференс сети не касается. Синтаксис
+   обязан компилироваться для `arm64` и `x86_64`: Swift-тип `Float16` не
+   используется (недоступен на x86_64 macOS), FP16-массивы читаются через
+   `vImageConvert_Planar16FtoPlanarF` или `NSNumber`-сабскрипт `MLMultiArray`.
 
 ---
 
@@ -1319,3 +1572,28 @@ final class RecordingOverlayManager {
 9. `enum PostProcessingError` содержит все 7 кейсов §5.1 с ассоциированными типами.
 10. Realtime-пара сервисов и протокол `RealtimeTranscriptBackend` собраны по §4.4–4.7;
     Configuration-структуры — value types с полями из спеки.
+11. `[new]` Пять файлов `Sources/GigaAM*.swift` и типы §4.8 существуют с точными
+    именами; `AIProvider.onDevice`, `OnDeviceLLMBackend`, три локальных кейса
+    `TranscriptionError` и три новых члена `AppState` — по §2.1, §2.2, §4.1.
+
+---
+
+## Новые сущности / New Entities
+
+| Сущность | Файл | Раздел |
+|---|---|---|
+| `Sources/GigaAMModelCatalog.swift`: `enum GigaAMModelCatalog`, `struct GigaAMArtifactFile`, `enum GigaAMComputeMode` `[new]` | `[new]` | §1.2, §4.8 |
+| `Sources/GigaAMMelExtractor.swift`: `enum GigaAMMelExtractor`, `struct GigaAMMelFeatures` `[new]` | `[new]` | §1.2, §4.8 |
+| `static func GigaAMMelExtractor.hzToMelHTK(_ hz: Double) -> Double`, `static func GigaAMMelExtractor.melToHzHTK(_ mel: Double) -> Double` `[new]` | `Sources/GigaAMMelExtractor.swift` | §4.8 |
+| `Sources/GigaAMTokenizer.swift`: `struct GigaAMTokenizer` `[new]` | `[new]` | §1.2, §4.8 |
+| `Sources/GigaAMTranscriber.swift`: `protocol GigaAMCoreMLBackend`, `final class LiveGigaAMCoreMLBackend`, `enum GigaAMTranscriber`, `actor GigaAMModelRuntime` `[new]` | `[new]` | §1.2, §4.8 |
+| `Sources/GigaAMModelManager.swift`: `final class GigaAMModelManager`, `enum GigaAMModelState` `[new]` | `[new]` | §1.2, §4.8 |
+| `Tests/GigaAMTests.swift`: `enum GigaAMTests` `[new]` | `[new]` | §1.2 |
+| `AIProvider.onDevice`, `AIProvider.onDeviceBatchModel`, `AIProvider.hasLLMBackend(onDeviceLLMBackend:)`, обязательный параметр `onDeviceLLMBackend` (без дефолта) у `skipsLLMCleanup` `[new]` | `Sources/AIProvider.swift` | §2.1 |
+| `enum OnDeviceLLMBackend` (+ `storageKey`, `title`, `llmProvider`) `[new]` | `Sources/AIProvider.swift` | §2.1 |
+| `AppState.onDeviceLLMBackend`, `AppState.gigaAMComputeMode`, `AppState.gigaAMModelManager`, параметр `hasLLMBackend` у `sessionNeedsLLMContext` `[new]` | `Sources/AppState.swift` | §2.2 |
+| `TranscriptionError.localModelNotInstalled` / `.localModelInvalid(String)` / `.localInferenceFailed(String)`, `TranscriptionError.isLocalModelError` `[new]` | `Sources/TranscriptionService.swift` | §4.1 |
+| `TranscriptionService.init(…, gigaAMComputeMode:)`, `transcriptionAttempts(forModel:)`, `effectiveTimeoutSeconds(forModel:configuredSeconds:)`, `timeoutError(forModel:timeoutSeconds:)` `[new]` | `Sources/TranscriptionService.swift` | §4.1 |
+| `"gigaam-v4-e2e-rnnt"` в `ModelConfiguration.transcriptionModels` `[new]` | `Sources/ModelConfiguration.swift` | §5.5 |
+| `struct OnDeviceProviderFields`, `struct GigaAMModelCardContent` `[new]` | `Sources/Settings/SettingsShared.swift` | §9 |
+| os_log-категория `"LocalTranscription"` `[new]` | `Sources/GigaAM*.swift` | §1.1 |
