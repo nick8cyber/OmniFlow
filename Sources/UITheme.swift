@@ -178,15 +178,20 @@ struct FnAdviceBanner: View {
     }
 }
 
-/// Selectable provider tile (Gemini vs OpenAI-compatible) used in Settings
-/// and in the Setup wizard.
+/// Selectable provider tile (Gemini, OpenAI-compatible, or On-Device) used in
+/// Settings and in the Setup wizard.
 struct ProviderCard: View {
     let provider: AIProvider
     let isSelected: Bool
+    var isEnabled: Bool = true
+    var disabledHint: String? = nil
     let onSelect: () -> Void
 
     var body: some View {
-        Button(action: onSelect) {
+        Button {
+            guard isEnabled else { return }
+            onSelect()
+        } label: {
             HStack(alignment: .top, spacing: 10) {
                 Image(systemName: provider.sfSymbol)
                     .font(.system(size: 15, weight: .semibold))
@@ -201,6 +206,11 @@ struct ProviderCard: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.leading)
+                    if !isEnabled, let disabledHint {
+                        Text(disabledHint)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 Spacer(minLength: 8)
                 if isSelected {
@@ -213,20 +223,26 @@ struct ProviderCard: View {
             .overlay(RoundedRectangle(cornerRadius: 10)
                 .stroke(isSelected ? Color.accentColor : Color.primary.opacity(0.08),
                         lineWidth: isSelected ? 2 : 1))
+            .opacity(isEnabled ? 1.0 : 0.5)
         }
         .buttonStyle(.plain)
+        .disabled(!isEnabled)
     }
 }
 
-/// HStack pair of provider tiles filling the available width.
+/// Vertical stack of full-width provider tiles so all three providers and their
+/// subtitles remain readable inside the 520 pt Setup window (ADR-0012).
 struct ProviderCardPair: View {
     @Binding var selection: AIProvider
 
     var body: some View {
-        HStack(spacing: 12) {
+        VStack(spacing: 10) {
             ForEach(AIProvider.allCases) { provider in
+                let enabled = provider != .onDevice || GigaAMModelCatalog.isRuntimeSupported
                 ProviderCard(provider: provider,
                              isSelected: selection == provider,
+                             isEnabled: enabled,
+                             disabledHint: enabled ? nil : GigaAMModelCatalog.unsupportedRuntimeHint,
                              onSelect: { selection = provider })
             }
         }

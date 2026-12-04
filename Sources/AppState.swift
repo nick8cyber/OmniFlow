@@ -277,7 +277,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
     static let defaultPostProcessingModel = "openai/gpt-oss-20b"
     static let defaultPostProcessingFallbackModel = "qwen/qwen3.6-27b"
     static let defaultContextModel = "qwen/qwen3.6-27b"
-    static let defaultAPIBaseURL = "https://api.groq.com/openai/v1"
+    static let defaultAPIBaseURL = AIProvider.defaultLLMBaseURL
 
     private let pasteAfterShortcutReleaseDelay: TimeInterval = 0.03
     private let pressEnterAfterPasteDelay: TimeInterval = 0.08
@@ -345,6 +345,35 @@ final class AppState: ObservableObject, @unchecked Sendable {
     }
     @Published var aiProvider: AIProvider {
         didSet { UserDefaults.standard.set(aiProvider.rawValue, forKey: AIProvider.storageKey) }
+    }
+    @Published var onDeviceLLMBackend: OnDeviceLLMBackend {
+        didSet {
+            UserDefaults.standard.set(onDeviceLLMBackend.rawValue, forKey: OnDeviceLLMBackend.storageKey)
+            if aiProvider == .onDevice, let llmProvider = onDeviceLLMBackend.llmProvider {
+                postProcessingModel = AIProvider.adjustedLLMModel(
+                    current: postProcessingModel,
+                    provider: llmProvider,
+                    fallback: Self.defaultPostProcessingModel)
+                postProcessingFallbackModel = AIProvider.adjustedLLMModel(
+                    current: postProcessingFallbackModel,
+                    provider: llmProvider,
+                    fallback: Self.defaultPostProcessingFallbackModel)
+                contextModel = AIProvider.adjustedLLMModel(
+                    current: contextModel,
+                    provider: llmProvider,
+                    fallback: Self.defaultContextModel)
+            }
+            rebuildContextService()
+            refreshAvailableModels()
+        }
+    }
+    @Published var gigaAMComputeMode: GigaAMComputeMode {
+        didSet {
+            UserDefaults.standard.set(gigaAMComputeMode.rawValue, forKey: GigaAMComputeMode.storageKey)
+            if oldValue != gigaAMComputeMode {
+                Task { await GigaAMModelRuntime.shared.unload() }
+            }
+        }
     }
     @Published var postProcessingModel: String {
         didSet { UserDefaults.standard.set(postProcessingModel, forKey: "post_processing_model") }
@@ -554,6 +583,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
     let audioRecorder = AudioRecorder()
     let hotkeyManager = HotkeyManager()
     let overlayManager = RecordingOverlayManager()
+    let gigaAMModelManager = GigaAMModelManager()
     private(set) var contextService: AppContextService
     let pipelineHistoryStore = PipelineHistoryStore()
     let shortcutSessionController = DictationShortcutSessionController()
@@ -623,6 +653,13 @@ final class AppState: ObservableObject, @unchecked Sendable {
         aiProvider = AIProvider.migrate(stored: UserDefaults.standard.string(forKey: AIProvider.storageKey),
                                         transcriptionModel: UserDefaults.standard.string(forKey: "transcription_model")
                                             ?? Self.defaultTranscriptionModel)
+        let initialOnDeviceLLMBackend = OnDeviceLLMBackend(
+            rawValue: UserDefaults.standard.string(forKey: OnDeviceLLMBackend.storageKey) ?? ""
+        ) ?? .none
+        onDeviceLLMBackend = initialOnDeviceLLMBackend
+        gigaAMComputeMode = GigaAMComputeMode(
+            rawValue: UserDefaults.standard.string(forKey: GigaAMComputeMode.storageKey) ?? ""
+        ) ?? .cpuExact
         postProcessingModel = UserDefaults.standard.string(forKey: "post_processing_model") ?? Self.defaultPostProcessingModel
         postProcessingFallbackModel = UserDefaults.standard.string(forKey: "post_processing_fallback_model") ?? Self.defaultPostProcessingFallbackModel
         contextModel = UserDefaults.standard.string(forKey: "context_model") ?? Self.defaultContextModel
@@ -669,14 +706,16 @@ final class AppState: ObservableObject, @unchecked Sendable {
             stored: UserDefaults.standard.string(forKey: AIProvider.storageKey),
             transcriptionModel: UserDefaults.standard.string(forKey: "transcription_model")
                 ?? Self.defaultTranscriptionModel)
+        let initialEffectiveLLMProvider = initialProvider.effectiveLLMProvider(
+            onDeviceLLMBackend: initialOnDeviceLLMBackend)
         let initialLLMBaseURL = AppSettingsStorage.load(account: "api_base_url") ?? ""
         contextService = Self.makeAppContextService(
             apiKey: Self.resolveLLMAPIKey(
-                provider: initialProvider,
+                provider: initialEffectiveLLMProvider,
                 apiBaseURL: initialLLMBaseURL,
                 apiKey: AppSettingsStorage.load(account: "groq_api_key") ?? "",
                 transcriptionAPIKey: AppSettingsStorage.load(account: "transcription_api_key") ?? ""),
-            baseURL: Self.resolveLLMBaseURL(provider: initialProvider,
+            baseURL: Self.resolveLLMBaseURL(provider: initialEffectiveLLMProvider,
                                             apiBaseURL: initialLLMBaseURL),
             customContextPrompt: UserDefaults.standard.string(forKey: "custom_context_prompt") ?? "",
             contextModel: UserDefaults.standard.string(forKey: "context_model") ?? Self.defaultContextModel,
@@ -696,14 +735,17 @@ final class AppState: ObservableObject, @unchecked Sendable {
         if aiProvider == .gemini, realtimeStreamingModel.isEmpty {
             realtimeStreamingModel = AIProvider.geminiLiveModel
         }
+        let launchLLMProvider: AIProvider = (aiProvider == .onDevice)
+            ? (onDeviceLLMBackend.llmProvider ?? .onDevice)
+            : aiProvider
         postProcessingModel = AIProvider.adjustedLLMModel(current: postProcessingModel,
-                                                          provider: aiProvider,
+                                                          provider: launchLLMProvider,
                                                           fallback: Self.defaultPostProcessingModel)
         postProcessingFallbackModel = AIProvider.adjustedLLMModel(current: postProcessingFallbackModel,
-                                                                  provider: aiProvider,
+                                                                  provider: launchLLMProvider,
                                                                   fallback: Self.defaultPostProcessingFallbackModel)
         contextModel = AIProvider.adjustedLLMModel(current: contextModel,
-                                                   provider: aiProvider,
+                                                   provider: launchLLMProvider,
                                                    fallback: Self.defaultContextModel)
         refreshAvailableModels()
         Self.writeRecordingStateFlag(false)
@@ -1112,6 +1154,10 @@ final class AppState: ObservableObject, @unchecked Sendable {
         case .automatic:
             if let rawSelection = selectionSnapshot.selectedText,
                !rawSelection.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                guard aiProvider.hasLLMBackend(onDeviceLLMBackend: onDeviceLLMBackend) else {
+                    rejectCommandModeLLMBackendRequirement(triggerMode: triggerMode)
+                    return nil
+                }
                 return .command(invocation: .automatic, selectedText: rawSelection)
             }
             return .dictation
@@ -1132,8 +1178,26 @@ final class AppState: ObservableObject, @unchecked Sendable {
                 rejectCommandModeSelectionRequirement(triggerMode: triggerMode)
                 return nil
             }
+            guard aiProvider.hasLLMBackend(onDeviceLLMBackend: onDeviceLLMBackend) else {
+                rejectCommandModeLLMBackendRequirement(triggerMode: triggerMode)
+                return nil
+            }
             return .command(invocation: .manual, selectedText: rawSelection)
         }
+    }
+
+    private func rejectCommandModeLLMBackendRequirement(triggerMode: RecordingTriggerMode) {
+        let message = "Edit Mode needs an LLM backend — select one in Settings → AI Provider."
+        currentSessionIntent = .dictation
+        activeRecordingTriggerMode = nil
+        cancelPendingShortcutStart()
+        errorMessage = message
+        statusText = message
+        debugStatusMessage = "Edit mode requires an LLM backend"
+        shortcutSessionController.reset()
+        playAlertSound(named: "Basso")
+        overlayManager.showError(message)
+        scheduleReadyStatusReset(after: 2, matching: [message])
     }
 
     private func rejectInvalidCommandModeModifier(triggerMode: RecordingTriggerMode, message: String) {
@@ -1305,6 +1369,13 @@ final class AppState: ObservableObject, @unchecked Sendable {
         }
 
         startRealtimeStreamingIfEnabled()
+        if GigaAMModelCatalog.handlesModel(transcriptionModel),
+           gigaAMModelManager.state == .ready {
+            let computeMode = gigaAMComputeMode
+            Task.detached(priority: .utility) {
+                await GigaAMModelRuntime.shared.prewarmIfNeeded(computeMode: computeMode)
+            }
+        }
 
         let deviceUID = selectedMicrophoneID
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -1381,8 +1452,10 @@ final class AppState: ObservableObject, @unchecked Sendable {
                 intent: currentSessionIntent,
                 preserveExactWording: preserveExactWording,
                 skipsLLMCleanup: aiProvider.skipsLLMCleanup(
-                    geminiTranscriptionMode: geminiTranscriptionMode),
-                outputLanguage: outputLanguage) else {
+                    geminiTranscriptionMode: geminiTranscriptionMode,
+                    onDeviceLLMBackend: onDeviceLLMBackend),
+                outputLanguage: outputLanguage,
+                hasLLMBackend: aiProvider.hasLLMBackend(onDeviceLLMBackend: onDeviceLLMBackend)) else {
             contextCaptureTask = nil
             lastContextScreenshotStatus = "Context inference skipped — session inserts verbatim"
             let snapshot = contextService.collectSelectionSnapshot()
@@ -1417,8 +1490,10 @@ final class AppState: ObservableObject, @unchecked Sendable {
     private static func sessionNeedsLLMContext(intent: SessionIntent,
                                        preserveExactWording: Bool,
                                        skipsLLMCleanup: Bool,
-                                       outputLanguage: String) -> Bool {
-        intent.isCommandMode
+                                       outputLanguage: String,
+                                       hasLLMBackend: Bool) -> Bool {
+        guard hasLLMBackend else { return false }
+        return intent.isCommandMode
             || !(preserveExactWording || skipsLLMCleanup)
             || !outputLanguage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -1611,8 +1686,10 @@ final class AppState: ObservableObject, @unchecked Sendable {
                         intent: sessionIntent,
                         preserveExactWording: self.preserveExactWording,
                         skipsLLMCleanup: self.aiProvider.skipsLLMCleanup(
-                            geminiTranscriptionMode: self.geminiTranscriptionMode),
-                        outputLanguage: self.outputLanguage)
+                            geminiTranscriptionMode: self.geminiTranscriptionMode,
+                            onDeviceLLMBackend: self.onDeviceLLMBackend),
+                        outputLanguage: self.outputLanguage,
+                        hasLLMBackend: self.aiProvider.hasLLMBackend(onDeviceLLMBackend: self.onDeviceLLMBackend))
                     if llmWillConsumeContext {
                         appContext = await Self.contextAfterWait(inFlightContextTask,
                                                                  seconds: Self.contextAwaitCapSeconds)
@@ -1637,7 +1714,9 @@ final class AppState: ObservableObject, @unchecked Sendable {
                                                           customSystemPrompt: self.customSystemPrompt,
                                                           outputLanguage: self.outputLanguage,
                                                           preserveExactWording: self.preserveExactWording,
-                                                          skipsLLMCleanup: self.aiProvider.skipsLLMCleanup(geminiTranscriptionMode: self.geminiTranscriptionMode))
+                                                          skipsLLMCleanup: self.aiProvider.skipsLLMCleanup(
+                                                              geminiTranscriptionMode: self.geminiTranscriptionMode,
+                                                              onDeviceLLMBackend: self.onDeviceLLMBackend))
                 try Task.checkCancellation()
                 await self.completeTranscription(result: result,
                                                  parsedTranscript: parsedTranscript,
@@ -1722,8 +1801,11 @@ final class AppState: ObservableObject, @unchecked Sendable {
             // dictated text stays in History.
             completionStatusText = "Edit mode failed — paste cancelled"
             statusText = "Error"
-            errorMessage = "Edit mode failed — paste cancelled. The dictated text is kept in History."
-            overlayManager.showError("Edit mode failed — paste cancelled. The dictated text is kept in History.")
+            let failureMessage = aiProvider.hasLLMBackend(onDeviceLLMBackend: onDeviceLLMBackend)
+                ? "Edit mode failed — paste cancelled. The dictated text is kept in History."
+                : "Edit Mode needs an LLM backend — select one in Settings → AI Provider."
+            errorMessage = failureMessage
+            overlayManager.showError(failureMessage)
             scheduleOverlayDismissAfterFailureIndicator(after: 2.5)
             Self.logPaste("command transform failed — paste cancelled")
         } else if trimmedFinal.isEmpty {
@@ -2006,7 +2088,11 @@ final class AppState: ObservableObject, @unchecked Sendable {
         guard !trimmedRawTranscript.isEmpty else {
             return ("", .skippedEmptyRawTranscript, "")
         }
+        let hasLLMBackend = aiProvider.hasLLMBackend(onDeviceLLMBackend: onDeviceLLMBackend)
         if case .command(let invocation, let selectedText) = intent {
+            guard hasLLMBackend else {
+                return ("", .commandModeFailedFallback(invocation: invocation), "")
+            }
             do {
                 let commandResult = try await postProcessingService.commandTransform(
                     selectedText: selectedText,
@@ -2030,6 +2116,9 @@ final class AppState: ObservableObject, @unchecked Sendable {
                 return (trimmedRawTranscript,
                         skipsLLMCleanup && !preserveExactWording ? .builtInProviderCleanup : .preservedExactWording,
                         "")
+            }
+            guard hasLLMBackend else {
+                return (trimmedRawTranscript, .preservedExactWordingTranslationFailedFallback, "")
             }
             do {
                 let translation = try await postProcessingService.translateVerbatim(
@@ -2127,18 +2216,26 @@ final class AppState: ObservableObject, @unchecked Sendable {
     /// (a Gemini model id means nothing to an OpenAI-compatible endpoint).
     func setAIProvider(_ provider: AIProvider) {
         guard provider != aiProvider else { return }
+        let previousProvider = aiProvider
         aiProvider = provider
+        if previousProvider == .onDevice, provider != .onDevice {
+            Task { await GigaAMModelRuntime.shared.unload() }
+        }
         transcriptionModel = AIProvider.adjustedBatchModel(current: transcriptionModel, provider: provider)
         realtimeStreamingModel = AIProvider.adjustedLiveModel(current: realtimeStreamingModel, provider: provider)
+        let llmProvider: AIProvider = (provider == .onDevice)
+            ? (onDeviceLLMBackend.llmProvider ?? .onDevice)
+            : provider
         postProcessingModel = AIProvider.adjustedLLMModel(current: postProcessingModel,
-                                                          provider: provider,
+                                                          provider: llmProvider,
                                                           fallback: Self.defaultPostProcessingModel)
         postProcessingFallbackModel = AIProvider.adjustedLLMModel(current: postProcessingFallbackModel,
-                                                                  provider: provider,
+                                                                  provider: llmProvider,
                                                                   fallback: Self.defaultPostProcessingFallbackModel)
         contextModel = AIProvider.adjustedLLMModel(current: contextModel,
-                                                   provider: provider,
+                                                   provider: llmProvider,
                                                    fallback: Self.defaultContextModel)
+        rebuildContextService()
         refreshAvailableModels()
     }
 
@@ -2149,6 +2246,10 @@ final class AppState: ObservableObject, @unchecked Sendable {
         modelListTask?.cancel()
         modelListGeneration += 1
         let generation = modelListGeneration
+        guard aiProvider.hasLLMBackend(onDeviceLLMBackend: onDeviceLLMBackend) else {
+            availableLLMModels = []
+            return
+        }
         let apiKey = resolvedLLMAPIKey
         let baseURL = resolvedLLMBaseURL
         guard !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -2169,6 +2270,10 @@ final class AppState: ObservableObject, @unchecked Sendable {
 
     private func startRealtimeStreamingIfEnabled() {
         guard realtimeStreamingEnabled else { return }
+        guard aiProvider != .onDevice,
+              !GigaAMModelCatalog.handlesModel(transcriptionModel) else {
+            return
+        }
         let model = realtimeStreamingModel.trimmingCharacters(in: .whitespacesAndNewlines)
         if GeminiLiveTranscription.handlesModel(model) {
             let configuration = GeminiLiveTranscriptionService.Configuration(
@@ -2249,7 +2354,8 @@ final class AppState: ObservableObject, @unchecked Sendable {
                                  transcriptionModel: transcriptionModel,
                                  language: resolvedTranscriptionLanguage,
                                  customVocabulary: customVocabulary,
-                                 geminiTranscriptionMode: geminiTranscriptionMode)
+                                 geminiTranscriptionMode: geminiTranscriptionMode,
+                                 gigaAMComputeMode: gigaAMComputeMode)
     }
 
     private var resolvedTranscriptionAPIKey: String {
@@ -2273,43 +2379,46 @@ final class AppState: ObservableObject, @unchecked Sendable {
         resolvedLLMAPIKey
     }
 
-    /// LLM-side endpoint (Edit Mode, verbatim translation, context). A Gemini
-    /// key is rejected by Groq: route through Google's OpenAI-compatible
-    /// endpoint unless the user configured their own base URL.
-    var resolvedLLMBaseURL: String {
-        Self.resolveLLMBaseURL(provider: aiProvider, apiBaseURL: apiBaseURL)
+    var hasLLMBackend: Bool {
+        aiProvider.hasLLMBackend(onDeviceLLMBackend: onDeviceLLMBackend)
     }
 
-    static func resolveLLMBaseURL(provider: AIProvider, apiBaseURL: String) -> String {
-        let base = apiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        if base.isEmpty, provider == .gemini {
-            return AIProvider.geminiValidationBaseURL
-        }
-        return base.isEmpty ? Self.defaultAPIBaseURL : base
+    private var effectiveLLMProvider: AIProvider? {
+        aiProvider.effectiveLLMProvider(onDeviceLLMBackend: onDeviceLLMBackend)
+    }
+
+    /// LLM-side endpoint (Edit Mode, verbatim translation, context). A Gemini
+    /// key is rejected by Groq: route through Google's OpenAI-compatible
+    /// endpoint unless the user configured their own base URL. Returns `""` in
+    /// 100% on-device mode (`.onDevice` + `.none`).
+    var resolvedLLMBaseURL: String {
+        Self.resolveLLMBaseURL(provider: effectiveLLMProvider, apiBaseURL: apiBaseURL)
+    }
+
+    static func resolveLLMBaseURL(provider: AIProvider?, apiBaseURL: String) -> String {
+        AIProvider.resolveLLMBaseURL(provider: provider, apiBaseURL: apiBaseURL)
     }
 
     /// Key for `resolvedLLMBaseURL`. On Gemini without a custom base URL the
     /// call lands on Google's shim, so it must carry the key that actually
     /// authenticates to Gemini — the transcription key when set, otherwise
-    /// the main key field (ADR-0006: LLM calls go "с тем же ключом"). A stale
-    /// non-Gemini key in `apiKey` produced HTTP 400 on every cleanup.
-    private var resolvedLLMAPIKey: String {
-        Self.resolveLLMAPIKey(provider: aiProvider,
+    /// the main key field (ADR-0006: LLM calls go "с тем же ключом"). Returns
+    /// `""` in 100% on-device mode (`.onDevice` + `.none`).
+    var resolvedLLMAPIKey: String {
+        Self.resolveLLMAPIKey(provider: effectiveLLMProvider,
                               apiBaseURL: apiBaseURL,
                               apiKey: apiKey,
                               transcriptionAPIKey: transcriptionAPIKey)
     }
 
-    static func resolveLLMAPIKey(provider: AIProvider,
+    static func resolveLLMAPIKey(provider: AIProvider?,
                                  apiBaseURL: String,
                                  apiKey: String,
                                  transcriptionAPIKey: String) -> String {
-        if provider == .gemini,
-           apiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let transcriptionKey = transcriptionAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            return transcriptionKey.isEmpty ? apiKey : transcriptionKey
-        }
-        return apiKey
+        AIProvider.resolveLLMAPIKey(provider: provider,
+                                    apiBaseURL: apiBaseURL,
+                                    apiKey: apiKey,
+                                    transcriptionAPIKey: transcriptionAPIKey)
     }
 
     private var resolvedPostProcessingBaseURL: String {
@@ -2321,6 +2430,10 @@ final class AppState: ObservableObject, @unchecked Sendable {
     /// Static so non-pipeline surfaces (Setup test step, History retry) reuse
     /// the exact same user-facing wording as the main dictation pipeline.
     static func formattedTranscriptionError(_ error: Error) -> String {
+        if let transcriptionError = error as? TranscriptionError,
+           transcriptionError.isLocalModelError {
+            return transcriptionError.localizedDescription
+        }
         if let code = Self.urlErrorCode(in: error) {
             switch code {
             case .notConnectedToInternet, .networkConnectionLost, .cannotConnectToHost,
@@ -2719,7 +2832,9 @@ final class AppState: ObservableObject, @unchecked Sendable {
                                                           customSystemPrompt: self.customSystemPrompt,
                                                           outputLanguage: self.outputLanguage,
                                                           preserveExactWording: self.preserveExactWording,
-                                                          skipsLLMCleanup: self.aiProvider.skipsLLMCleanup(geminiTranscriptionMode: self.geminiTranscriptionMode))
+                                                          skipsLLMCleanup: self.aiProvider.skipsLLMCleanup(
+                                                              geminiTranscriptionMode: self.geminiTranscriptionMode,
+                                                              onDeviceLLMBackend: self.onDeviceLLMBackend))
                 await MainActor.run {
                     self.finishRetry(item: item,
                                      parsedTranscript: parsedTranscript,

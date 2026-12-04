@@ -20,6 +20,11 @@ TEST_PRODUCTION_SOURCES = \
 	Sources/GeminiLiveTranscription.swift \
 	Sources/GeminiLiveTranscriptionService.swift \
 	Sources/GeminiTranscription.swift \
+	Sources/GigaAMMelExtractor.swift \
+	Sources/GigaAMModelCatalog.swift \
+	Sources/GigaAMModelManager.swift \
+	Sources/GigaAMTokenizer.swift \
+	Sources/GigaAMTranscriber.swift \
 	Sources/LLMAPITransport.swift \
 	Sources/LLMCooldownManager.swift \
 	Sources/LiveAudioLevelNormalizer.swift \

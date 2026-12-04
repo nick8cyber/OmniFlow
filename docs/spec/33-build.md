@@ -53,7 +53,7 @@ Dev-иконка — «hammer-on-waveform», чтобы в доке отлича
 `AppIcon-Source.png`, `AppIcon.icns`, `dmg-background.tiff` (+ png/@2x
 исходники), `demo.gif`.
 
-### TEST_PRODUCTION_SOURCES — точный список (27 файлов)
+### TEST_PRODUCTION_SOURCES — точный список (32 файла)
 
 Компиляция тестов тянет **только** эти продакшн-файлы (UI/AppKit-слой в тесты
 не входит):
@@ -66,6 +66,11 @@ Sources/AppSettingsDefaults.swift
 Sources/GeminiLiveTranscription.swift
 Sources/GeminiLiveTranscriptionService.swift
 Sources/GeminiTranscription.swift
+Sources/GigaAMMelExtractor.swift        [new]
+Sources/GigaAMModelCatalog.swift        [new]
+Sources/GigaAMModelManager.swift        [new]
+Sources/GigaAMTokenizer.swift           [new]
+Sources/GigaAMTranscriber.swift         [new]
 Sources/LLMAPITransport.swift
 Sources/LLMCooldownManager.swift
 Sources/LiveAudioLevelNormalizer.swift
@@ -91,10 +96,15 @@ Sources/ShortcutCore/ShortcutValidation.swift
 (`UpdateManager.swift` исключён из тестовой компоновки — он тянет AppKit ради
 одного `SemanticVersion`, а `SemanticVersion` давно живёт в отдельном файле;
 `PostProcessingService`/`LiveAudioLevelNormalizer`/`AppSettingsDefaults`
-добавлены сюитами аудита A.)
+добавлены сюитами аудита A; пять файлов `GigaAM*.swift` `[new]` добавлены
+сюитом `GigaAMTests` (ADR-0012): они импортируют только `Foundation`, `CoreML`,
+`Accelerate`, `AVFoundation`, `CryptoKit`, `Combine` — без AppKit/SwiftUI. `AIProvider.swift`
+и `TranscriptionService.swift` ссылаются на `GigaAMModelCatalog` / `GigaAMModelRuntime`, поэтому
+без этих файлов тестовая сборка не линкуется. Порядок списка — как в
+`Makefile` (алфавитно, `ShortcutCore/` в конце); маркер `[new]` — только в спеке.)
 
-`TEST_SOURCES = $(shell find Tests -name '*.swift' | LC_ALL=C sort)` (22 файла,
-спека 32).
+`TEST_SOURCES = $(shell find Tests -name '*.swift' | LC_ALL=C sort)` (23 файла,
+включая `Tests/GigaAMTests.swift` `[new]`; спека 32).
 
 ---
 
@@ -119,6 +129,21 @@ swiftc -parse-as-library \
 `$(APP_NAME)-arm64` / `$(APP_NAME)-x86_64`) + **`lipo -create -output`** в
 финальный бинарник + удаление промежуточных. Минимальная ОС — **macOS 13.0**
 (и в swiftc target, и в Info.plist `LSMinimumSystemVersion`).
+
+**Target сборки vs runtime-требование локальной модели** `[new]`:
+
+| Что | Минимальная macOS | Где задано |
+|---|---|---|
+| Приложение целиком (облачные провайдеры `gemini` / `openAICompatible`) | **13.0** | `-target <arch>-apple-macosx13.0`, `LSMinimumSystemVersion = 13.0` — **не меняются** |
+| Локальный режим `AIProvider.onDevice` (GigaAM-v4, CoreML8, `specificationVersion = 9`) | **15.0** | runtime: `GigaAMModelCatalog.minimumMacOSMajorVersion = 15`, `isRuntimeSupported` (`#available(macOS 15.0, *)`) `[new]` |
+
+Веса в бандл не входят и компилируются на машине пользователя
+(`MLModel.compileModel(at:)`, спека 22 §4a), поэтому сборка не требует поднимать
+target: на macOS 13–14 приложение запускается, а локальный режим недоступен
+(плитка `disabled`, спека 30 §6.0; отказ скачивания и рантайма — спека 22 §4a.3,
+10 §8.7). Код локального режима использует только API, доступные с macOS 13
+(`#available` нужен лишь для проверки формата весов), и `make typecheck` с
+`-target …-macosx13.0 -warnings-as-errors` проходит без предупреждений.
 
 `-parse-as-library` обязателен: в дереве нет main-файла для app-цели
 (точка входа — `@main` в `App.swift`, который Swift сам оборачивает).
@@ -223,6 +248,14 @@ codesign --force --options runtime --sign "$(CODESIGN_IDENTITY)" \
 никаких entitlements на accessibility/screen-recording (это TCC-разрешения,
 не entitlements — фиксировать, чтобы не «чинили» не туда).
 
+`[new]` Локальная модель GigaAM-v4 (ADR-0012) entitlements **не добавляет**:
+CoreML-инференс и `MLModel.compileModel(at:)` работают под Hardened Runtime без ключей,
+скачивание весов в не-sandboxed приложении не требует
+`com.apple.security.network.client`. После сборки `OmniFlow.entitlements` по-прежнему
+содержит только `com.apple.security.device.audio-input`. Universal-сборка
+(`make ARCH=universal CODESIGN_IDENTITY=-`) обязана компилировать `GigaAM*.swift` для
+`arm64` и `x86_64` (Swift-тип `Float16` не используется, спека 01 §10 п. 7).
+
 ---
 
 ## 5. Info.plist (базовый, до пропатчивания)
@@ -274,12 +307,24 @@ codesign --force --options runtime --sign "$(CODESIGN_IDENTITY)" \
 
 - [ ] Переменные: APP_NAME ?= OmniFlow Dev, BUNDLE_ID ?= com.nick8cyber.omniflow.dev, CODESIGN_IDENTITY ?= OmniFlow Dev, ARCH ?= uname -m; экранирование пробела в пути цели
 - [ ] SOURCES = find Sources -name '*.swift' | LC_ALL=C sort
-- [ ] TEST_PRODUCTION_SOURCES — ровно 27 файлов из §1 (без UI-слоя)
+- [ ] TEST_PRODUCTION_SOURCES — ровно 32 файла из §1 (без UI-слоя; включая 5 файлов `GigaAM*.swift` `[new]`); TEST_SOURCES — 23 файла (`Tests/GigaAMTests.swift` `[new]`)
 - [ ] all: swiftc -parse-as-library -target <arch>-apple-macosx13.0; universal = arm64 + x86_64 + lipo
 - [ ] Бандл: Contents/MacOS + Contents/Resources/AppIcon.icns; plutil -replace: CFBundleName/DisplayName/Executable/Identifier + 3 usage-описания с $(APP_NAME)
 - [ ] codesign --force --options runtime --sign identity --entitlements OmniFlow.entitlements
 - [ ] check = typecheck (-warnings-as-errors) + test (сборка раннера + запуск) + validate (plutil -lint, bash -n, ruby YAML)
 - [ ] icon: sips 10 размеров → iconutil -c icns; выбор dev/stable иконки по APP_NAME
 - [ ] dmg: staging + Finder-alias /Applications + create-dmg (параметры §3.3); codesign-dmg; notarize = notarytool + stapler
-- [ ] Entitlements: только com.apple.security.device.audio-input = true
+- [ ] Entitlements: только com.apple.security.device.audio-input = true (локальная модель `[new]` новых ключей не добавляет)
+- [ ] `[new]` `make ARCH=universal CODESIGN_IDENTITY=-` — exit 0, бинарник `arm64` + `x86_64` (`lipo -archs`), веса GigaAM в бандл не копируются
 - [ ] Info.plist: все ключи §5, LSUIElement, LSMinimumSystemVersion 13.0, CFBundleVersion == CFBundleShortVersionString; OmniFlowBuildTag добавляет CI
+- [ ] `[new]` Target сборки остаётся `macosx13.0`; runtime-требование macOS 15.0+ для CoreML8-весов GigaAM проверяется `GigaAMModelCatalog.isRuntimeSupported` (§2.1), а не поднятием `LSMinimumSystemVersion`
+
+---
+
+## Новые сущности / New Entities
+
+| Сущность | Раздел |
+|---|---|
+| `Sources/GigaAMMelExtractor.swift`, `Sources/GigaAMModelCatalog.swift`, `Sources/GigaAMModelManager.swift`, `Sources/GigaAMTokenizer.swift`, `Sources/GigaAMTranscriber.swift` в `TEST_PRODUCTION_SOURCES` `[new]` | §1 |
+| `Tests/GigaAMTests.swift` в `TEST_SOURCES` `[new]` | §1 |
+| Runtime-требование macOS 15.0+ для `AIProvider.onDevice` (`GigaAMModelCatalog.minimumMacOSMajorVersion`, `isRuntimeSupported`) при target сборки macOS 13.0 `[new]` | §2.1 |

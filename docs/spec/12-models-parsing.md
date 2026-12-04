@@ -98,9 +98,19 @@ public static let transcriptionModels = [
     "whisper-large-v3-turbo",
     // Свой ключ и provider URL в transcription overrides; smart mode
     // сам чистит текст, пост-обработке остаётся меньше работы.
-    "gemini-3.5-transcribe"
+    "gemini-3.5-transcribe",
+    // [new] Локальная GigaAM-v4 E2E RNN-T (CoreML, ADR-0012): без ключа и сети;
+    // == AIProvider.onDeviceBatchModel == GigaAMModelCatalog.modelID [new].
+    "gigaam-v4-e2e-rnnt"   // [new]
 ]
 ```
+
+`[new]` `"gigaam-v4-e2e-rnnt"` роутится в локальный транспорт
+`GigaAMModelCatalog.handlesModel(_:)` `[new]` (спека 10 §8) в любом режиме
+провайдера; `config(for:)` для него — fallback-строка (`nil`/`false`), в LLM-запросах
+модель не участвует. `TranscriptionResponseParser` к локальному результату не
+применяется (текст приходит из `GigaAMTokenizer.decode` `[new]`, фильтр галлюцинаций
+Whisper не нужен).
 
 Дефолт контекстной модели: `AppContextService.defaultContextModel = "qwen/qwen3.6-27b"` (vision-модель — обязательное условие для скриншотов).
 
@@ -221,8 +231,17 @@ trim → пусто → ""
 - [ ] `ModelConfig` с четырьмя полями; `config(for:)` c нормализацией trim+lowercase и пятью алиасами без провайдера.
 - [ ] Таблица конфигов 1-в-1: 4096/`"low"`/false только у `openai/gpt-oss-20b`; `"none"`+false+strip у `qwen/qwen3.6-27b`; strip у `qwen/qwen3-32b`; fallback — все `nil`/`false`.
 - [ ] `stripThinkTags`: два якоренных regex `^(?:\s*<think>[\s\S]*?</think>)+` и `^\s*<think>[\s\S]*$`, затем trim; вызывается только при `shouldStripThinkTags`.
-- [ ] Списки `llmModels` (6 моделей), `visionModels` (`qwen/qwen3.6-27b`), `transcriptionModels` (`whisper-large-v3`, `whisper-large-v3-turbo`, `gemini-3.5-transcribe`).
+- [ ] Списки `llmModels` (6 моделей), `visionModels` (`qwen/qwen3.6-27b`), `transcriptionModels` (`whisper-large-v3`, `whisper-large-v3-turbo`, `gemini-3.5-transcribe`, `gigaam-v4-e2e-rnnt` `[new]`).
 - [ ] Парсер ответа транскрипции: JSON `text` → hallucination check → текст или `""`; не-JSON → склейка строк пробелом + trim; пусто → `invalidResponse`.
 - [ ] Галлюцинации: точные 10 фраз, нормализация lowercase + срез пунктуации/пробелов по краям, порог `no_speech_prob >= 0.1` по `segments.first`, отсутствие segments/prob — фильтр пропускается.
 - [ ] Санитайзеры: `postProcessedTranscript` (кавычки + `EMPTY`→""), `verbatimTranslation` (кавычки, EMPTY сохраняется), `commandModeTranscript` (только trim).
 - [ ] Guard-детектор: маркер-множество (21 слово), preamble-regex, stopWords (точный список), overlap-порог 0.35, страж пустого Output Language.
+
+---
+
+## Новые сущности / New Entities
+
+- `"gigaam-v4-e2e-rnnt"` в `ModelConfiguration.transcriptionModels` `[new]` — §1.4.
+- `GigaAMModelCatalog.handlesModel(_:)` `[new]` — маршрутизация локальной модели, §1.4.
+- `GigaAMTokenizer.decode(_:)` `[new]` — источник локального текста вместо `TranscriptionResponseParser`, §1.4.
+- `AIProvider.onDeviceBatchModel` `[new]` — та же строка-идентификатор, §1.4.

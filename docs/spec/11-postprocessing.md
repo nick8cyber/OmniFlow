@@ -552,12 +552,27 @@ split по { "\n", ",", ";" } → trim каждого → filter непусты�
 
 ## 11. Пайплайн в AppState (`processTranscript`)
 
-Вход: `rawTranscript` (после `parseTranscriptCommands` — выше по потоку вырезается опциональная команда press-enter), `intent`, `context`, сервис, `customVocabulary`, `customSystemPrompt`, `outputLanguage`, `preserveExactWording`, `skipsLLMCleanup` (= `aiProvider.skipsLLMCleanup(geminiTranscriptionMode:)`, т.е. провайдер Gemini в режиме `smart`, ADR-0010).
+Вход: `rawTranscript` (после `parseTranscriptCommands` — выше по потоку вырезается опциональная команда press-enter), `intent`, `context`, сервис, `customVocabulary`, `customSystemPrompt`, `outputLanguage`, `preserveExactWording`, `skipsLLMCleanup` (= `aiProvider.skipsLLMCleanup(geminiTranscriptionMode:onDeviceLLMBackend:)`, т.е. провайдер Gemini в режиме `smart`, ADR-0010, **или** `[new]` локальный провайдер `onDevice` с `OnDeviceLLMBackend.none`, ADR-0012; параметр `onDeviceLLMBackend` `[new]` обязателен — без значения по умолчанию, чтобы компилятор заставил обновить все вызовы: `Sources/AppState.swift:1383, 1613, 1640, 2722` → `onDeviceLLMBackend: onDeviceLLMBackend`, `Tests/AIProviderTests.swift` → явное значение).
+
+`[new]` Таблица `skipsLLMCleanup(geminiTranscriptionMode:onDeviceLLMBackend:)` и
+`hasLLMBackend(onDeviceLLMBackend:)` (`Sources/AIProvider.swift`):
+
+| `aiProvider` | Режим / бэкенд | `skipsLLMCleanup` | `hasLLMBackend` | LLM-пути (cleanup / Edit Mode / перевод / контекст) |
+|---|---|---|---|---|
+| `.gemini` | `smart` | `true` | `true` | cleanup пропущен; Edit Mode/перевод/контекст — шим Google |
+| `.gemini` | `verbatim` | `false` | `true` | все через шим Google |
+| `.openAICompatible` | — | `false` | `true` | все через `api_base_url` |
+| `.onDevice` `[new]` | `.none` `[new]` | `true` | `false` | **ни одного запроса**: cleanup пропущен, Edit Mode → ошибка, перевод → фолбэк, контекст не снимается; `effectiveLLMProvider(onDeviceLLMBackend:) == nil` `[new]` → `resolvedLLMBaseURL == ""` и `resolvedLLMAPIKey == ""` (спека 01 §2.1) |
+| `.onDevice` `[new]` | `.gemini` `[new]` | `false` | `true` | все через шим Google (`resolveLLMBaseURL(provider: .gemini, …)`) |
+| `.onDevice` `[new]` | `.openAICompatible` `[new]` | `false` | `true` | все через `api_base_url` (`resolveLLMBaseURL(provider: .openAICompatible, …)`) |
 
 Строгий порядок (важно для 1-в-1 воспроизведения):
 
 1. Raw после trim пуст → `("", .skippedEmptyRawTranscript, "")` — макросы и пост-обработка не запускаются.
 2. `intent == .command(invocation, selectedText)` → `commandTransform(...)`; успех → `(result.transcript, .commandModeSucceeded(...))`; любая ошибка → `(selectedText, .commandModeFailedFallback(...), "")`.
+   - `[new]` При `!aiProvider.hasLLMBackend(onDeviceLLMBackend:)` (`.onDevice` + `.none`) `commandTransform` не вызывается: сразу `("", .commandModeFailedFallback(invocation:), "")` — без сети и без вставки поверх выделения (ADR-0009). Это **страховка**: основной отказ происходит мгновенно на старте Edit Mode, ДО начала записи (`resolveSessionIntent` → `rejectCommandModeLLMBackendRequirement(triggerMode:)` `[new]`, по образцу `rejectCommandModeSelectionRequirement`, `Sources/AppState.swift:1150`; спека 00 §2.6), а сюда попадает только сессия, у которой бэкенд сняли во время записи, или повтор command-записи из истории.
+   - `[new]` Ветка вставки `if case .commandModeFailedFallback = result.outcome` (`Sources/AppState.swift:1719-1726`): вставка отменяется всегда (ADR-0009), но при `!aiProvider.hasLLMBackend(onDeviceLLMBackend:)` `errorMessage` и тост `overlayManager.showError` = `"Edit Mode needs an LLM backend — select one in Settings → AI Provider."` вместо общего `"Edit mode failed — paste cancelled. The dictated text is kept in History."`; `statusText = "Error"`, `scheduleOverlayDismissAfterFailureIndicator(after: 2.5)` и лог `"command transform failed — paste cancelled"` — как в общей ветке. Диктовка остаётся в истории.
+   - `[new]` Повтор command-записи из истории (`finishRetry`) эту ветку вставки не проходит: в записи истории фиксируется `postProcessingStatus = "Edit mode failed — paste cancelled (<automatic|manual>)"` (`debugStatus = "Retried"`), `errorMessage` не перезаписывается; пустой результат не трогает буфер обмена и `lastTranscript`.
 3. **Voice macro** (`findMatchingMacro`) — проверяется ДО preserveExactWording и cleanup:
    - `normalize(transcript)` = lowercased → вырезать все символы `CharacterSet.punctuationCharacters` → trim.
    - Совпадение — только точное равенство нормализованной диктовки и `normalize(macro.command)` по предвычисленному списку `precomputedMacros`.
@@ -566,10 +581,13 @@ split по { "\n", ",", ";" } → trim каждого → filter непусты�
 4. **Preserve exact wording / built-in cleanup** (`preserveExactWording || skipsLLMCleanup`):
    - Output Language пуст → `(trimmedRaw, .preservedExactWording | .builtInProviderCleanup, "")` — LLM полностью
      пропускается. `.builtInProviderCleanup` возвращается, когда пропуск вызван
-     провайдером Gemini в режиме `smart` (он сам возвращает чистый текст), а не
-     тумблером пользователя. При `verbatim`-режиме Gemini `skipsLLMCleanup` ложен —
-     дословный транскрипт идёт в обычный cleanup из пункта 5.
+     провайдером Gemini в режиме `smart` (он сам возвращает чистый текст) или
+     `[new]` локальным GigaAM-v4 без LLM-бэкенда (E2E-пунктуация и регистр встроены
+     в модель), а не тумблером пользователя. При `verbatim`-режиме Gemini и в
+     гибриде `onDevice` с бэкендом `skipsLLMCleanup` ложен — транскрипт идёт в
+     обычный cleanup из пункта 5.
    - Output Language задан → `translateVerbatim(transcript:, targetLanguage:)` — иначе перевод бы молча потерялся; промпт сохраняет филлер/регистр/профанити 1:1.
+     `[new]` При `!hasLLMBackend` перевод не запрашивается: сразу `(trimmedRaw, .preservedExactWordingTranslationFailedFallback, "")` — никаких неавторизованных сетевых запросов.
    - Ошибка перевода → `(trimmedRaw, .preservedExactWordingTranslationFailedFallback, "")`.
 5. Обычный cleanup → `postProcess(...)`; успех → `(result.transcript, .postProcessingSucceeded)`; ошибка → `(trimmedRaw, .postProcessingFailedFallback, "")`.
 
@@ -595,3 +613,15 @@ split по { "\n", ",", ";" } → trim каждого → filter непусты�
 - [ ] Output Language: `applyOutputLanguage` строка `"\n\nIMPORTANT: Translate the final cleaned text into {lang}. Output ONLY in {lang}, regardless of the original spoken language."`; в command-mode — замена строки `- Preserve the original language unless VOICE_COMMAND explicitly requests translation.` на `- Output the result in {lang}.`; guard выключен при непустом языке.
 - [ ] Voice macros: нормализация (lowercase + удалить пунктуацию + trim), точное совпадение, приоритет перед cleanup/preserve; payload вставляется без LLM.
 - [ ] Preserve exact wording: без языка — raw без LLM; с языком — translateVerbatim; ошибка — raw.
+- [ ] `[new]` `skipsLLMCleanup(geminiTranscriptionMode:onDeviceLLMBackend:)` (параметр без дефолта, все вызовы обновлены): `true` у Gemini+smart и `onDevice`+`none`; при `onDevice`+`none` (`hasLLMBackend == false`) Edit Mode отказывает на старте до записи (`rejectCommandModeLLMBackendRequirement`), страховка в `processTranscript` → `("", .commandModeFailedFallback, "")` без запроса и с текстом `"Edit Mode needs an LLM backend — select one in Settings → AI Provider."`, Output Language → `.preservedExactWordingTranslationFailedFallback` без запроса; в гибриде — обычный пайплайн через выбранный бэкенд.
+
+---
+
+## Новые сущности / New Entities
+
+- `AIProvider.onDevice` `[new]` — третий режим провайдера (ADR-0012), §11.
+- `enum OnDeviceLLMBackend` (`none` / `gemini` / `openAICompatible`) `[new]` — §11.
+- Параметр `onDeviceLLMBackend` (обязательный, без дефолта) у `AIProvider.skipsLLMCleanup(geminiTranscriptionMode:onDeviceLLMBackend:)` `[new]` — §11.
+- `AppState.rejectCommandModeLLMBackendRequirement(triggerMode:)` (private) `[new]` — §11, спека 00 §2.6.
+- `AIProvider.hasLLMBackend(onDeviceLLMBackend:)` `[new]` — §11.
+- `AIProvider.effectiveLLMProvider(onDeviceLLMBackend:) -> AIProvider?` `[new]` — §11 (пустые LLM-URL/ключ при `.onDevice` + `.none`, спека 01 §2.1).

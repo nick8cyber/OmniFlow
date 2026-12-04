@@ -141,6 +141,8 @@ struct ProviderSettingsFields: View {
             GeminiProviderFields(showsModelDescription: showsModelDescription)
         case .openAICompatible:
             OpenAIProviderFields(showsModelDescription: showsModelDescription)
+        case .onDevice:
+            OnDeviceProviderFields(showsModelDescription: showsModelDescription)
         }
     }
 }
@@ -463,5 +465,277 @@ struct OpenAIProviderFields: View {
 
     private func commitRealtimeModel() {
         appState.realtimeStreamingModel = normalized(realtimeModelDraft)
+    }
+}
+
+// MARK: - On-Device (GigaAM-v4) provider fields
+
+struct GigaAMModelCardContent: View {
+    @ObservedObject var manager: GigaAMModelManager
+    @State private var showDeleteConfirmation = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Text("GigaAM-v4 (~483 MB)")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                stateControls
+            }
+            if case .downloading(let progress) = manager.state {
+                ProgressView(value: progress)
+                    .progressViewStyle(.linear)
+            }
+            if case .failed(let message) = manager.state {
+                Text(message)
+                    .font(.caption)
+                    .foregroundColor(.red)
+            }
+            Text("Runs entirely on this Mac. Audio never leaves your computer.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .onAppear {
+            manager.refreshState()
+        }
+        .confirmationDialog(
+            "Delete the on-device GigaAM-v4 model?",
+            isPresented: $showDeleteConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Delete", role: .destructive) {
+                manager.deleteModel()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("You can download it again later in Settings → AI Provider.")
+        }
+    }
+
+    @ViewBuilder
+    private var stateControls: some View {
+        switch manager.state {
+        case .notInstalled:
+            Button("Download") {
+                manager.startDownload()
+            }
+            .controlSize(.small)
+            .disabled(manager.isDeleting)
+        case .downloading(let progress):
+            HStack(spacing: 8) {
+                Text("\(Int((progress * 100).rounded()))%")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Button("Cancel") {
+                    manager.cancelDownload()
+                }
+                .controlSize(.small)
+            }
+        case .verifying:
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text("Verifying checksums…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        case .compiling:
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text("Optimizing for this Mac…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        case .ready:
+            HStack(spacing: 8) {
+                Label("Installed", systemImage: "checkmark.circle.fill")
+                    .font(.caption)
+                    .foregroundColor(.green)
+                Button("Delete", role: .destructive) {
+                    showDeleteConfirmation = true
+                }
+                .controlSize(.small)
+                .disabled(manager.isDeleting)
+            }
+        case .failed:
+            Button("Retry") {
+                manager.startDownload()
+            }
+            .controlSize(.small)
+            .disabled(manager.isDeleting)
+        }
+    }
+}
+
+struct OnDeviceProviderFields: View {
+    @EnvironmentObject private var appState: AppState
+    let showsModelDescription: Bool
+
+    @State private var baseURLDraft = ""
+    @State private var postProcessingModelDraft = AppState.defaultPostProcessingModel
+    @State private var postProcessingFallbackModelDraft = AppState.defaultPostProcessingFallbackModel
+    @State private var contextModelDraft = AppState.defaultContextModel
+    @FocusState private var baseURLFieldFocused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            if showsModelDescription {
+                Text("Speech is transcribed locally with GigaAM-v4 CoreML. Optionally choose an LLM backend for cleanup, Edit Mode, translation, and context.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if GigaAMModelCatalog.isRuntimeSupported {
+                SettingsCard(title: "On-Device Model", icon: "waveform.and.mic") {
+                    GigaAMModelCardContent(manager: appState.gigaAMModelManager)
+                }
+            } else {
+                InfoBanner(icon: "exclamationmark.triangle.fill",
+                           text: GigaAMModelCatalog.unsupportedRuntimeMessage,
+                           kind: .warning)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Picker("Performance", selection: $appState.gigaAMComputeMode) {
+                    ForEach(GigaAMComputeMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                Text("Neural Engine is faster but may differ from the reference on rare words.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Picker("LLM Backend", selection: $appState.onDeviceLLMBackend) {
+                    ForEach(OnDeviceLLMBackend.allCases) { backend in
+                        Text(backend.title).tag(backend)
+                    }
+                }
+                Text(appState.onDeviceLLMBackend == .none
+                     ? "No API key needed. Cleanup, Edit Mode, translation and context are off."
+                     : "Audio is transcribed on this Mac; only the text goes to the selected LLM for cleanup, Edit Mode, translation and context.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            switch appState.onDeviceLLMBackend {
+            case .none:
+                EmptyView()
+            case .gemini:
+                ModelDropdownView(title: "Context Model",
+                                  subtitle: "Used for context inference, with a text-only retry when screenshot analysis fails. Screenshot analysis requires a model that accepts image input.",
+                                  predefinedModels: AIProvider.geminiContextModels,
+                                  fetchedModels: appState.availableLLMModels,
+                                  defaultModel: AIProvider.geminiLLMModel,
+                                  textDraft: $contextModelDraft,
+                                  onCommit: { appState.contextModel = normalized(contextModelDraft) },
+                                  onReset: {
+                                      contextModelDraft = AIProvider.geminiLLMModel
+                                      appState.contextModel = AIProvider.geminiLLMModel
+                                  })
+            case .openAICompatible:
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("API Base URL")
+                        .font(.caption.weight(.semibold))
+                    Text("Change this to use a different OpenAI-compatible API provider.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        TextField(AppState.defaultAPIBaseURL, text: $baseURLDraft)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: NSFont.systemFontSize(for: .small), design: .monospaced))
+                            .focused($baseURLFieldFocused)
+                            .onSubmit(commitBaseURL)
+                        Button("Reset to Default") {
+                            baseURLDraft = ""
+                            commitBaseURL()
+                        }
+                        .font(.caption)
+                    }
+                    .onChange(of: baseURLFieldFocused) { focused in
+                        if !focused { commitBaseURL() }
+                    }
+                }
+
+                ModelDropdownView(title: "Post-Processing Model",
+                                  subtitle: "Used for transcript cleanup and Edit Mode transforms.",
+                                  predefinedModels: ModelConfiguration.llmModels,
+                                  fetchedModels: appState.availableLLMModels,
+                                  defaultModel: AppState.defaultPostProcessingModel,
+                                  textDraft: $postProcessingModelDraft,
+                                  onCommit: { appState.postProcessingModel = normalized(postProcessingModelDraft) },
+                                  onReset: {
+                                      postProcessingModelDraft = AppState.defaultPostProcessingModel
+                                      appState.postProcessingModel = AppState.defaultPostProcessingModel
+                                  })
+                CooldownWarningView(model: appState.postProcessingModel,
+                                    message: { time in "Daily limit reached — resets at \(time)" })
+                ModelDropdownView(title: "Post-Processing Fallback Model",
+                                  subtitle: "Used as the explicit retry model when the primary model fails.",
+                                  predefinedModels: ModelConfiguration.llmModels,
+                                  fetchedModels: appState.availableLLMModels,
+                                  defaultModel: AppState.defaultPostProcessingFallbackModel,
+                                  textDraft: $postProcessingFallbackModelDraft,
+                                  onCommit: { appState.postProcessingFallbackModel = normalized(postProcessingFallbackModelDraft) },
+                                  onReset: {
+                                      postProcessingFallbackModelDraft = AppState.defaultPostProcessingFallbackModel
+                                      appState.postProcessingFallbackModel = AppState.defaultPostProcessingFallbackModel
+                                  })
+                CooldownWarningView(model: appState.postProcessingFallbackModel,
+                                    message: { time in "Fallback daily limit reached — resets at \(time)" })
+                ModelDropdownView(title: "Context Model",
+                                  subtitle: "Used for context inference, with a text-only retry when screenshot analysis fails. Screenshot analysis requires a model that accepts image input.",
+                                  predefinedModels: ModelConfiguration.visionModels,
+                                  fetchedModels: appState.availableLLMModels,
+                                  defaultModel: AppState.defaultContextModel,
+                                  textDraft: $contextModelDraft,
+                                  onCommit: { appState.contextModel = normalized(contextModelDraft) },
+                                  onReset: {
+                                      contextModelDraft = AppState.defaultContextModel
+                                      appState.contextModel = AppState.defaultContextModel
+                                  })
+            }
+        }
+        .onAppear(perform: reloadDrafts)
+        .onChange(of: appState.apiBaseURL) { newValue in
+            if !baseURLFieldFocused { baseURLDraft = newValue }
+        }
+        .onChange(of: appState.postProcessingModel) { newValue in
+            if !isEditing(postProcessingModelDraft, appState.postProcessingModel) {
+                postProcessingModelDraft = newValue
+            }
+        }
+        .onChange(of: appState.postProcessingFallbackModel) { newValue in
+            if !isEditing(postProcessingFallbackModelDraft, appState.postProcessingFallbackModel) {
+                postProcessingFallbackModelDraft = newValue
+            }
+        }
+        .onChange(of: appState.contextModel) { newValue in
+            if !isEditing(contextModelDraft, appState.contextModel) {
+                contextModelDraft = newValue
+            }
+        }
+    }
+
+    private func isEditing(_ draft: String, _ committed: String) -> Bool {
+        draft.trimmingCharacters(in: .whitespacesAndNewlines) != committed
+    }
+
+    private func normalized(_ value: String) -> String {
+        value.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func reloadDrafts() {
+        baseURLDraft = appState.apiBaseURL
+        postProcessingModelDraft = appState.postProcessingModel
+        postProcessingFallbackModelDraft = appState.postProcessingFallbackModel
+        contextModelDraft = appState.contextModel
+    }
+
+    private func commitBaseURL() {
+        let trimmed = normalized(baseURLDraft)
+        appState.apiBaseURL = trimmed
+        baseURLDraft = trimmed
     }
 }

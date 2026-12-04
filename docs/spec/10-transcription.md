@@ -8,7 +8,7 @@
 
 ## 1. Общая картина
 
-Три транспорта транскрипции:
+Четыре сетевых транспорта транскрипции и один локальный `[new]`:
 
 | Транспорт | Модели | Протокол |
 |---|---|---|
@@ -16,6 +16,7 @@
 | Батч Gemini (Interactions API) | `gemini-*-transcribe*`, кроме `*-live` | `POST {base}/interactions`, JSON с inline base64-аудио |
 | OpenAI Realtime WebSocket | модель из настройки `realtime_streaming_model` | WebSocket `wss://.../v1/realtime?intent=transcription` |
 | Gemini Live WebSocket | `gemini-*-transcribe-live` | WebSocket BidiGenerateContent |
+| Локальный GigaAM-v4 CoreML `[new]` | `gigaam-v4-e2e-rnnt` (`GigaAMModelCatalog.handlesModel` `[new]`) | без сети: WAV → log-mel → CoreML Encoder → жадный RNN-T (§8) |
 
 ### 1.1. Развилка провайдера (`ai_provider`)
 
@@ -28,12 +29,27 @@
 - **валидацию ключа**: Gemini валидируется через OpenAI-совместимый эндпоинт
   Google `AIProvider.geminiValidationBaseURL`
   (`https://generativelanguage.googleapis.com/v1beta/openai`, Bearer);
-- **пайплайн**: `AIProvider.skipsLLMCleanup(geminiTranscriptionMode:)` — у Gemini
+- **пайплайн**: `AIProvider.skipsLLMCleanup(geminiTranscriptionMode:onDeviceLLMBackend:)` — у Gemini
   в режиме `smart` отдельный LLM-cleanup не запускается (см. спеку 11 §11,
   outcome `.builtInProviderCleanup`); при `verbatim` cleanup выполняется;
 - **согласованность моделей при переключении**: `adjustedBatchModel` /
   `adjustedLiveModel` не оставляют Gemini-модель на OpenAI-эндпоинте и наоборот
   (live-модель при уходе с Gemini сбрасывается в пусто = «дефолт провайдера»).
+
+С 2026-12-04 (ADR-0012) — третье значение `onDevice` `[new]` (`AIProvider.onDevice`):
+
+- **транспорт**: `setAIProvider(.onDevice)` ставит `transcription_model =
+  AIProvider.onDeviceBatchModel` (`"gigaam-v4-e2e-rnnt"`) `[new]`; распознавание идёт
+  локально (§8), ключ и `baseURL` не нужны; realtime не стартует (§7.2);
+- **LLM-бэкенд**: `OnDeviceLLMBackend` `[new]` (`on_device_llm_backend`, дефолт `none`);
+  `skipsLLMCleanup(geminiTranscriptionMode:onDeviceLLMBackend:)` → `true` при `none`
+  (пунктуация и регистр встроены в E2E-модель), в гибриде — `false`;
+- **валидация ключа**: при `none` не выполняется; в гибриде — как у выбранного
+  бэкенда (Gemini → `geminiValidationBaseURL`, иначе `api_base_url`).
+
+Локальный транспорт выбирается **по модели**: `GigaAMModelCatalog.handlesModel(_:)`
+`[new]` (trim + регистронезависимое равенство `"gigaam-v4-e2e-rnnt"`) срабатывает в
+любом режиме провайдера.
 
 Аудио от `AudioRecorder`:
 - **Файл для батч-загрузки**: нормализованный WAV, PCM16 mono, 16 000 Гц (`recordingTargetFormat`).
@@ -89,12 +105,17 @@ init(
     baseURL: String = "https://api.groq.com/openai/v1",
     transcriptionModel: String = "whisper-large-v3",
     language: String? = nil,
-    customVocabulary: String = ""
+    customVocabulary: String = "",
+    geminiTranscriptionMode: GeminiTranscriptionMode = .smart,
+    gigaAMComputeMode: GigaAMComputeMode = .cpuExact   // [new]
 ) throws
 ```
 
 Правила инициализации:
 1. Модель: trim whitespace/newlines; пустая → `"whisper-large-v3"`.
+1a. `[new]` Если `GigaAMModelCatalog.handlesModel(model)` — HTTP-настройки не
+    используются: шаги 2–3 пропускаются, пустые или невалидные `baseURL` и
+    `apiKey` не бросают `invalidBaseURL`; сохраняется `gigaAMComputeMode`.
 2. Если `GeminiTranscription.handlesModel(model)` → базовый URL заменяется: `GeminiTranscription.resolvedBaseURL(from: baseURL)` (см. раздел 4.2). Иначе используется как есть. Это сознательная подмена: существующие инсталляции хранят Groq URL, Gemini-хост подставляется без ручного перебивания настройки.
 3. `normalizedBaseURL(from:)` для итогового URL:
    - trim; пусто → `TranscriptionError.invalidBaseURL("Provider URL is empty.")`;
@@ -115,6 +136,13 @@ private var transcriptionTimeoutSeconds: TimeInterval {
 ```
 Дефолт — 20 секунд; override ключом `transcription_timeout_seconds` (только если > 0).
 
+`[new]` Эффективный таймаут попытки —
+`static func effectiveTimeoutSeconds(forModel:configuredSeconds:)`: для
+GigaAM-модели `max(transcriptionTimeoutSeconds, GigaAMModelCatalog.minimumTimeoutSeconds)`
+= `max(transcriptionTimeoutSeconds, 60)` (холодная загрузка моделей + инференс
+длинной записи на CPU), для остальных — `transcriptionTimeoutSeconds` без изменений.
+`transcribeAttempt(fileURL:)` берёт таймаут именно из этой функции.
+
 ### 3.3. Retry-политика (`transcribe(fileURL:)`)
 
 `transcribe(fileURL:)` — retry-цикл (порт вин-версии, `ProviderRouter.TranscribeAttempts`):
@@ -129,6 +157,13 @@ static func transcribeWithRetries(attempts: Int = transcriptionAttempts,
                                   operation: () async throws -> String) async throws -> String
 ```
 
+`[new]` Число попыток — `static func transcriptionAttempts(forModel:) -> Int`: GigaAM-модель
+→ **1**, остальные → `transcriptionAttempts` (3). `transcribe(fileURL:)` вызывает
+`transcribeWithRetries(attempts: Self.transcriptionAttempts(forModel: transcriptionModel))`.
+Локальный инференс детерминирован: повтор на тех же данных даст тот же
+результат, поэтому пустой результат `""` не повторяется — единственная попытка
+завершается `.emptyTranscript` по общему правилу цикла.
+
 Ретраятся только transient-ошибки — те, что повтор может починить
 (`isRetryableTranscriptionError`, паритет `ProviderRouter.ShouldRetrySameProvider`):
 
@@ -140,6 +175,7 @@ static func transcribeWithRetries(attempts: Int = transcriptionAttempts,
 | Транспорт | `.uploadFailed`, `.submissionFailed`, `URLError` | да |
 | HTTP | `.httpStatus(status)` | только `status >= 500` |
 | Детерминированные | `.httpStatus` 4xx/429 (rate limit ведает фолбэк-цепочка), `.invalidBaseURL`, `.audioPreparationFailed`, `CancellationError` | нет — fail fast, квота не жжётся |
+| Локальные `[new]` | `.localModelNotInstalled`, `.localModelInvalid`, `.localInferenceFailed` | нет — `isRetryableTranscriptionError == false` |
 
 Лог повтора — `os_log(.info, log: transcriptionLog, "transcription attempt %d failed with a transient error, retrying: …")`.
 Основание (из вин-README): ручной повтор решал каждый transient-сбой — холодный
@@ -152,11 +188,24 @@ static func transcribeWithRetries(attempts: Int = transcriptionAttempts,
 - Кто первый вызвал `finish(_:)` — тот резюмит continuation; вторая задача отменяется.
 - Отмена внешней задачи → `finish(.failure(CancellationError()))`.
 - Если загрузка упала с `URLError.code == .timedOut`, ошибка переписывается в `TranscriptionError.transcriptionTimedOut(timeoutSeconds)`.
+- `[new]` Ошибка таймаута (и срабатывание таймера, и перепись `URLError.timedOut`)
+  строится через `static func timeoutError(forModel:timeoutSeconds:) -> TranscriptionError`
+  `[new]`: для GigaAM-модели (`GigaAMModelCatalog.handlesModel`) →
+  `TranscriptionError.localInferenceFailed("Transcription timed out — try again.")`,
+  для остальных → `.transcriptionTimedOut(timeoutSeconds)` без изменений. Локальный
+  таймаут — локальная ошибка (`isLocalModelError == true`): `AppState.formattedTranscriptionError`
+  возвращает её текст на шаге 0 и **не обращается к `NetworkMonitor.isOnline`**,
+  поэтому таймаут локальной модели без сети (`isOnline == false`) никогда не
+  превращается в `"No internet — check connection"` (спека 00 §2.10, ADR-0012).
 
 ### 3.4. Роутинг внутри батча
 
 ```swift
 private func transcribeAudio(fileURL: URL) async throws -> String {
+    if GigaAMModelCatalog.handlesModel(transcriptionModel) {          // [new]
+        return try await GigaAMModelRuntime.shared.transcribe(fileURL: fileURL,
+                                                             computeMode: gigaAMComputeMode)
+    }
     if GeminiTranscription.handlesModel(transcriptionModel) {
         return try await transcribeWithGemini(fileURL: fileURL)
     }
@@ -272,8 +321,23 @@ enum TranscriptionError: LocalizedError {
     case audioPreparationFailed(String)      // "Audio preparation failed: \(msg)"
     case emptyTranscript                     // "The provider returned an empty transcript."
     case httpStatus(Int, String)             // сообщение = friendlyHTTPMessage(status:host:)
+    case localModelNotInstalled              // [new] "The on-device GigaAM-v4 model is not installed. Download it in Settings → AI Provider."
+    case localModelInvalid(String)           // [new] "On-device model files are invalid: \(msg). Delete and download the model again in Settings → AI Provider."
+    case localInferenceFailed(String)        // [new] "On-device transcription failed: \(msg)"
+    var isLocalModelError: Bool { get }      // [new] true только для трёх кейсов выше
 }
 ```
+
+`[new]` Локальные кейсы бросает только транспорт §8 и таймаут локальной
+модели (§3.3.1, `timeoutError(forModel:timeoutSeconds:)` →
+`.localInferenceFailed("Transcription timed out — try again.")`); `msg` — статичное
+техническое описание (напр. `"unexpected encoder output shape"`) без путей,
+текста и содержимого тензоров. В текстах нет слов `"offline"`, `"network"`,
+`"internet connection"`, `"not connected"`, `"cannot find host"`; `"timed out"`
+допустимо только в сообщении локального таймаута.
+`AppState.formattedTranscriptionError` перехватывает локальные ошибки до
+строковых эвристик и до обращения к `NetworkMonitor.isOnline` (спека 00 §2.10),
+поэтому `"timed out"` в локальном тексте не ведёт к `"No internet — check connection"`.
 
 `.httpStatus` бросается вместо `.submissionFailed` из `processBatchResponse` и из `transcribeWithGemini` (обе ветки обязаны нести статус — иначе 429/4xx ретраятся как «transient» и жгут поминутный rate-limit),
 код статуса нужен для retry-классификации (§3.3). `.emptyTranscript` бросает
@@ -765,6 +829,9 @@ return RealtimeTranscriptionError.serverError(
 ```swift
 private func startRealtimeStreamingIfEnabled() {
     guard realtimeStreamingEnabled else { return }
+    // 0. [new] Локальная модель GigaAM-v4: никаких WebSocket — аудио не покидает Mac.
+    guard aiProvider != .onDevice,
+          !GigaAMModelCatalog.handlesModel(transcriptionModel) else { return }
     let model = realtimeStreamingModel.trimmingCharacters(in: .whitespacesAndNewlines)
 
     // 1. Gemini live-модель — стримить именно её.
@@ -801,6 +868,7 @@ private func startRealtimeStreamingIfEnabled() {
 
 | `realtimeStreamingModel` | Батчевая `transcriptionModel` | Что стартует |
 |---|---|---|
+| любой | `gigaam-v4-e2e-rnnt` или `aiProvider == .onDevice` `[new]` | **ничего** — realtime скип, только локальный GigaAM-v4 (§8) |
 | `gemini-*-transcribe-live` | любой | **Gemini Live** (стрим) |
 | другое / пустое | `gemini-*-transcribe*` (не live) | **ничего** — realtime скип, только батч Gemini |
 | другое / пустое | не-Gemini | **OpenAI Realtime** |
@@ -850,13 +918,209 @@ private static func resolveRawTranscript(
 
 ---
 
+## 8. Локальный транспорт GigaAM-v4 E2E RNN-T (CoreML) `[new]`
+
+Референс: ADR-0012; файлы `Sources/GigaAMModelCatalog.swift`,
+`Sources/GigaAMMelExtractor.swift`, `Sources/GigaAMTokenizer.swift`,
+`Sources/GigaAMTranscriber.swift` `[new]` (контракты — спека 01 §4.8). Модель —
+`ai-sage/GigaAM-v4` (head `e2e`, revision `rnnt`), CoreML-экспорт
+`smkrv/gigaam-v4-e2e-rnnt-coreml@4501b92b55f6a6d22adc2bbd3f58491b999e0d32`. Математика
+front-end — строго `salute-developers/GigaAM/gigaam/preprocess.py` и `model_info.json`
+артефакта. Сетевых вызовов нет; `customVocabulary` и `language` моделью не
+используются (русский + английский + IT-термины распознаются нативно).
+
+### 8.1. Входное аудио (`GigaAMMelExtractor.loadSamples(from:)`) `[new]`
+
+- `AVAudioFile(forReading:)` на WAV рекордера (PCM16 mono 16 000 Гц, спека 20).
+- Если `processingFormat` уже `16 000 Гц, 1 канал` — чтение в `AVAudioPCMBuffer`
+  (`.pcmFormatFloat32`) и копия `floatChannelData[0]` → `[Float]` в диапазоне
+  `[-1.0, 1.0)`; иначе — `AVAudioConverter` в `16 kHz mono Float32` (ресемплинг и
+  даунмикс).
+- Ошибка открытия/конвертации → `TranscriptionError.audioPreparationFailed(String)`
+  (non-retryable, сообщение без пути файла).
+
+### 8.2. Нарезка длинных записей (`chunkRanges(for:)`) `[new]`
+
+Окно `GigaAMv4Encoder` фиксировано: 30 с = `480_000` отсчётов → `2999` mel-фреймов.
+
+1. `samples.count <= 480_000` → один кусок `0..<count`.
+2. Иначе цикл по `chunkStart` (старт `0`):
+   - остаток `count - chunkStart <= 480_000` → последний кусок `chunkStart..<count`;
+   - иначе поиск silence valley в диапазоне
+     `[chunkStart + 400_000 ..< chunkStart + 480_000]` (25–30 с куска): окна длиной
+     `1600` отсчётов (100 мс) с шагом `800` (50 мс), старты
+     `w = chunkStart + 400_000, …, chunkStart + 478_400` (99 окон, окно целиком внутри
+     диапазона); энергия окна = средний квадрат амплитуды
+     (`vDSP_measqv`); выбирается минимум (при равенстве — раннее окно);
+   - разрез по центру тихого окна `cut = w + 800` (всегда `<= chunkStart + 479_200`);
+     кусок `chunkStart..<cut`, далее `chunkStart = cut`.
+3. Каждый кусок распознаётся независимо (§8.3–8.6); тексты кусков trim, пустые
+   пропускаются, остальные склеиваются через одиночный пробел `" "`.
+   Между кусками — `try Task.checkCancellation()`.
+
+### 8.3. Mel-спектрограмма (`logMelSpectrogram(_:)`, `features(for:)`) `[new]`
+
+Параметры: `sampleRate = 16_000`, `nFFT = 320` (`nFreqs = nFFT / 2 + 1 = 161`),
+`winLength = 320`, `hopLength = 160`, `center = false` (без паддинга краёв), без
+pre-emphasis и без нормализации амплитуды.
+
+1. **Число фреймов**: `samples.count < 320` → `melFrames = 0` → кусок возвращает
+   `""` **без вызова CoreML**; иначе
+   `melFrames = min(2999, (samples.count - 320) / 160 + 1)` (`32_000 → 199`,
+   `480_000 → 2999`). Фрейм `t` — отсчёты `[t · 160, t · 160 + 320)`.
+2. **Периодическое окно Ханна** (как `torch.hann_window(320, periodic=True)`):
+   `w[n] = Float(0.5 * (1.0 - cos(2.0 * Double.pi * Double(n) / 320.0)))`, `n = 0..<320`.
+3. **Вещественный DFT на 320 точек матрицами** (окно вшито в базис,
+   строится один раз в `Double`, хранится в `Float`, row-major):
+   - `W_cos[n, k] = w[n] · cos(2π · k · n / 320)`, форма `[320 × 161]`;
+   - `W_sin[n, k] = −w[n] · sin(2π · k · n / 320)`, форма `[320 × 161]`;
+   - `Frames[t, n] = samples[t · 160 + n]`, форма `[melFrames × 320]`;
+   - `Re = Frames × W_cos`, `Im = Frames × W_sin` — два вызова `vDSP_mmul`
+     (`M = melFrames`, `N = 161`, `P = 320`), форма `[melFrames × 161]`;
+   - спектр мощности `Power[t, k] = Re[t, k]² + Im[t, k]²` (`power = 2.0`, без
+     нормировки на длину окна).
+4. **64 HTK mel-фильтра** (`0...8000 Гц`, `norm = nil`, как `torchaudio
+   melscale_fbanks(mel_scale="htk")`), `FB[161 × 64]`, считается в `Double`:
+   - `hzToMelHTK(f) = 2595.0 * log10(1.0 + f / 700.0)`,
+     `melToHzHTK(m) = 700.0 * (pow(10.0, m / 2595.0) - 1.0)`;
+   - 66 точек: `m_i = hzToMelHTK(8000) · i / 65`, `f_i = melToHzHTK(m_i)`, `i = 0...65`;
+   - `allFreqs[k] = 8000.0 * Double(k) / 160.0`, `k = 0...160`;
+   - `FB[k, j] = max(0, min((allFreqs[k] − f_j) / (f_{j+1} − f_j),
+     (f_{j+2} − allFreqs[k]) / (f_{j+2} − f_{j+1})))`, `j = 0...63`.
+5. **Mel-проекция**: `Mel = Power × FB` через `vDSP_mmul` (`M = melFrames`, `N = 64`,
+   `P = 161`), форма `[melFrames × 64]`.
+6. **`SpecScaler`**: `logMel = logf(min(max(x, 1e-9), 1e9))` — натуральный логарифм
+   в `Float32` (чистый fp32, без fp16-квантования буферов).
+7. **Упаковка входов энкодера** (`GigaAMMelFeatures` `[new]`):
+   - `features`: `MLMultiArray(shape: [1, 64, 2999], dataType: .float32)`; запись
+     `features[0, m, t] = logMel[t · 64 + m]` **строго по `strides`** (смещение
+     `m · strides[1] + t · strides[2]`); хвост `t ∈ melFrames..<2999` заполнен `0`;
+   - `length`: `MLMultiArray(shape: [1], dataType: .int32)`, `length[0] = Int32(melFrames)`.
+
+### 8.4. CoreML-контракт и профили исполнения `[new]`
+
+| Модель (`Compiled/*.mlmodelc`) | Входы | Выходы |
+|---|---|---|
+| `GigaAMv4Encoder` (FLOAT16 внутри) | `features` Float32 `[1, 64, 2999]`, `length` Int32 `[1]` | `encoded` `[1, 768, 750]`, `encoded_len` `[1]` (`((length + 1) / 2 + 1) / 2`) |
+| `GigaAMv4DecoderStep` (FLOAT32) | `token` Int32 `[1, 1]`, `h_in` / `c_in` Float32 `[1, 1, 320]` | `dec_out` `[1, 320]`, `h_out` / `c_out` `[1, 1, 320]` |
+| `GigaAMv4JointStep` (FLOAT32) | `enc_t` Float32 `[1, 768]`, `dec_t` Float32 `[1, 320]` | `logits` `[1, 1025]` (сырые логиты, argmax-инвариантны) |
+
+- **Формат весов и минимальная ОС** `[new]`: все три `model.mlmodel` ревизии
+  `4501b92b55f6a6d22adc2bbd3f58491b999e0d32` имеют `specificationVersion = 9`
+  (CoreML8), который компилируется и загружается только на **macOS 15.0+**.
+  Приложение по-прежнему собирается под `-target <arch>-apple-macosx13.0`
+  (`LSMinimumSystemVersion = 13.0`, спека 33 §2.1) ради облачных провайдеров;
+  локальный режим — runtime-требование `GigaAMModelCatalog.minimumMacOSMajorVersion = 15`
+  `[new]`, проверяемое через `GigaAMModelCatalog.isRuntimeSupported` `[new]` (§8.7).
+- **Stride-safe доступ**: чтение и запись всех `MLMultiArray` (`features`, `encoded`,
+  `logits`, `h`, `c`) — только через `strides` (смещение = Σ `index[i] · strides[i]`),
+  без предположения о C-contiguous раскладке. Поддерживаемые `dataType`:
+  `.float32`, `.double`, `.float16`; FP16 читается без Swift-типа `Float16`
+  (недоступен на x86_64 macOS) — через `vImageConvert_Planar16FtoPlanarF` или
+  `NSNumber`-сабскрипт; прочие типы и неожиданные формы →
+  `TranscriptionError.localInferenceFailed("unexpected <name> output")`.
+- **`enc_t`**: для фрейма `t` — новый `MLMultiArray [1, 768]` Float32 с
+  `enc_t[0, c] = encoded[0, c, t]` (`c = 0..<768`), оба по `strides`.
+- **Профили** `GigaAMComputeMode` `[new]` (UserDefaults `gigaam_compute_mode`):
+  `.cpuExact` (дефолт) — все три модели `MLModelConfiguration.computeUnits = .cpuOnly`
+  (токен-в-токен с PyTorch fp32); `.neuralEngine` — `Encoder` на `.cpuAndNeuralEngine`,
+  `DecoderStep` + `JointStep` всегда `.cpuOnly` (FP16-округление в голове RNN-T
+  переворачивает пограничные токены). На `x86_64` Neural Engine нет — CoreML
+  исполняет на CPU.
+
+### 8.5. Жадный RNN-T декодер (`GigaAMTranscriber.greedyDecode`) `[new]`
+
+Константы: `blankID = 1024`, `vocabSize = 1024`, `numClasses = 1025`, `predHidden = 320`,
+`encHidden = 768`, `maxSymbolsPerStep = 10`.
+
+1. `(encoded, encodedLen) = backend.encode(features:length:)`.
+2. `validFrames = max(0, min(750, encodedLen, ((melFrames + 1) / 2 + 1) / 2))`
+   (`GigaAMTranscriber.validEncodedFrames`).
+3. Старт: ровно один вызов
+   `DecoderStep(token: 1024, h_in: zeros[1, 1, 320], c_in: zeros[1, 1, 320])` →
+   `(decOut, hState, cState)`; `tokens = []`.
+4. Для `t` в `0..<validFrames`:
+   - `try Task.checkCancellation()` (кооперативная отмена по `Esc`);
+   - `enc_t = encoded[0, :, t]` по `strides` (§8.4);
+   - до `maxSymbolsPerStep = 10` раз: `logits = JointStep(enc_t, decOut)`;
+     `bestID = argmax(logits[0, 0..<1025])` (ничья → меньший индекс);
+     - `bestID == 1024` (blank) → переход к `t + 1` **без вызова `DecoderStep`**;
+     - `0 <= bestID < 1024` → `tokens.append(bestID)`;
+       `(decOut, hState, cState) = DecoderStep(token: bestID, h_in: hState, c_in: cState)`;
+   - после 10 не-blank символов на одном `t` — принудительный переход к `t + 1`.
+5. Результат — `tokens` → `GigaAMTokenizer.decode` (§8.6).
+
+### 8.6. Детокенизация (`GigaAMTokenizer`) `[new]`
+
+- `tokens.json` — JSON-массив ровно из `1024` строк (SentencePiece, `▁` = граница
+  слова, `[0] == "<unk>"`); иной размер или невалидный JSON →
+  `TranscriptionError.localModelInvalid`.
+- `decode(_:)`: пропустить токен `0` (`"<unk>"`) и индексы вне `1..<1024`;
+  склеить куски без разделителя; заменить `▁` (`\u{2581}`) на `" "`;
+  trim пробелов по краям. Пунктуация и регистр приходят из модели (E2E).
+
+### 8.7. Runtime, ошибки и встраивание в `TranscriptionService` `[new]`
+
+- `actor GigaAMModelRuntime` (`shared`) сериализует доступ к загруженным
+  `LiveGigaAMCoreMLBackend` + `GigaAMTokenizer`: `transcribe(fileURL:computeMode:)` →
+  `loadSamples` → `chunkRanges` → на кусок `features` + `greedyDecode` + `decode` →
+  склейка. Модели грузятся лениво (или заранее через
+  `prewarmIfNeeded(computeMode:)` на старте записи); смена `computeMode` →
+  перезагрузка.
+- **Таймер авто-выгрузки** `[new]` (`idleUnloadSeconds = 300` c): в **начале**
+  `transcribe(fileURL:computeMode:)` — до загрузки моделей и до долгого
+  (10+ мин) прогона — запланированный таймер простоя отменяется (задача
+  таймера `cancel()` + сброс поколения таймера), чтобы `unload()` не сработал
+  посреди инференса; после завершения вызова (успех, ошибка или отмена,
+  через `defer`) таймер планируется заново. `prewarmIfNeeded(computeMode:)`
+  тоже отменяет старый таймер в начале и планирует новый в конце. Срабатывание
+  таймера выгружает модели, только если его поколение совпадает с текущим
+  и активного `transcribe` нет.
+- **Поля таймера в `actor GigaAMModelRuntime`** `[new]`:
+  `private var idleTimerGeneration: UInt64` `[new]` и
+  `private var activeTranscriptions: Int` `[new]`. Инвариант: при входе в
+  `transcribe(fileURL:computeMode:)` выполняются `activeTranscriptions += 1` и
+  `idleTimerGeneration += 1` (прошлый sleep-таймер становится устаревшим и
+  отменяется); в `defer` — `activeTranscriptions -= 1`, и новый 300-секундный
+  таймер выгрузки запускается **только при `activeTranscriptions == 0`** (с
+  захватом текущего `idleTimerGeneration`). Сработавший таймер вызывает `unload()`
+  лишь при совпадении захваченного поколения с `idleTimerGeneration` и
+  `activeTranscriptions == 0`.
+- **Проверка ОС до загрузки моделей** `[new]`: `GigaAMModelRuntime.transcribe(fileURL:computeMode:)`
+  и `prewarmIfNeeded(computeMode:)` первым делом проверяют
+  `GigaAMModelCatalog.isRuntimeSupported` `[new]`; при `false` `transcribe`
+  сразу бросает `TranscriptionError.localModelInvalid("On-device GigaAM-v4 requires macOS 15 or newer.")`
+  (без чтения аудио, без `MLModel(contentsOf:)` и без сети; в тексте нет слов
+  `"offline"` / `"network"`), а `prewarmIfNeeded` молча возвращается.
+  `LiveGigaAMCoreMLBackend.init(compiledDirectory:computeMode:)` выполняет ту же
+  проверку первой строкой и бросает ту же ошибку (страховка для прямых вызовов).
+- Нет `install_receipt.json` / `Compiled/*.mlmodelc` → `.localModelNotInstalled`;
+  ошибка `MLModel(contentsOf:configuration:)` или `tokens.json` ≠ 1024 →
+  `.localModelInvalid(String)`; ошибка `prediction(from:)` или неожиданная форма →
+  `.localInferenceFailed(String)`; `CancellationError` пробрасывается как есть.
+- `TranscriptionService` для GigaAM-модели: `init` без нормализации `baseURL` (§3.1),
+  `attempts = 1` (§3.3), таймаут `max(transcriptionTimeoutSeconds, 60)` (§3.2), гонка
+  с таймером и отмена — общие (§3.3.1): отмена внешней задачи отменяет
+  upload-задачу, и декодер выходит на ближайшем `Task.checkCancellation()`;
+  срабатывание таймера бросает
+  `.localInferenceFailed("Transcription timed out — try again.")` (`timeoutError(forModel:timeoutSeconds:)` `[new]`),
+  а не `.transcriptionTimedOut`.
+- Локальные ошибки (включая локальный таймаут) non-retryable
+  (`isRetryableTranscriptionError == false`) и не подменяются на
+  `"No internet — check connection"` даже при `NetworkMonitor.isOnline == false`
+  (спека 00 §2.10).
+- История и повтор (`retryTranscription(item:)`, `retryLastRecording()`, Setup-тест)
+  идут через `makeTranscriptionService()` и автоматически получают локальный путь.
+
+---
+
 ## Чек-лист «что должно получиться в коде»
 
 - [ ] `RealtimeTranscriptBackend` — AnyObject-протокол: `onPartialUpdate`, `start() throws`, `appendPCM16(Data)`, `commitAndAwaitFinal() async throws -> String`, `cancel()`.
 - [ ] Батч OpenAI/Groq: `POST {base}/audio/transcriptions`; multipart в порядке model → response_format → (language) → file; boundary = `UUID().uuidString`; Bearer-аутентификация.
 - [ ] `response_format`: `verbose_json` только для `whisper-1`, `whisper-large-v3`, `whisper-large-v3-turbo` (lowercased), иначе `json`.
 - [ ] Content-Type файла: `.wav`→`audio/wav`, `.mp3`→`audio/mpeg`, `.m4a`→`audio/mp4`, дефолт `audio/mp4`.
-- [ ] Таймаут транскрипции: `UserDefaults` `"transcription_timeout_seconds"` > 0, иначе 20 с; гонка задача-загрузка vs таймер; `URLError.timedOut` → `transcriptionTimedOut`.
+- [ ] Таймаут транскрипции: `UserDefaults` `"transcription_timeout_seconds"` > 0, иначе 20 с; гонка задача-загрузка vs таймер; `URLError.timedOut` → `transcriptionTimedOut`; `[new]` для GigaAM-модели таймаут → `localInferenceFailed("Transcription timed out — try again.")` через `timeoutError(forModel:timeoutSeconds:)`, без `NetworkMonitor.isOnline`.
 - [ ] Валидация ключа: `GET {base}/models`, таймаут 10 с, Bearer; 200 = валиден.
 - [ ] `friendlyHTTPMessage`: тексты 401/403/404/413/400/429/5xx/default — дословно из раздела 3.8.
 - [ ] Нормализация base URL: http/https, хост обязателен, `"/"`→`""`, срез хвостовых слэшей.
@@ -874,3 +1138,29 @@ private static func resolveRawTranscript(
 - [ ] Роутинг: `gemini-*-transcribe-live` → Live; батчевый Gemini в `transcriptionModel` → realtime отключён; иначе OpenAI Realtime; ошибка старта → без realtime; ошибка коммита (кроме отмены) → батч по файлу; realtime берёт `realtime_streaming_model`, отдельные transcription key/URL с фоллбеком на LLM key/URL.
 - [ ] Пустой Live-результат: пик уровня < 0.03 → `""` без запросов; иначе батч по WAV.
 - [ ] Retry-политика батча: 3 попытки; transient = emptyTranscript/timeout/pollFailed/transcriptionFailed/uploadFailed/submissionFailed/URLError/HTTP ≥ 500; 429 и прочие 4xx, invalidBaseURL, audioPreparationFailed, отмена — без ретрая.
+- [ ] `[new]` GigaAM-v4: `handlesModel` = trim + регистронезависимо `"gigaam-v4-e2e-rnnt"`; `init` не требует `baseURL`/`apiKey`; `attempts = 1`; таймаут `max(configured, 60)`; локальные ошибки non-retryable; realtime при локальной модели не стартует.
+- [ ] `[new]` Mel: 16 кГц, nFFT/win 320, hop 160, `center = false`, periodic Hann, DFT-базис `320×161` через `vDSP_mmul`, 64 HTK-фильтра `0...8000` Гц без нормировки, `ln(clamp(x, 1e-9, 1e9))`; `melFrames = min(2999, (n − 320) / 160 + 1)`, `< 320` → `""` без CoreML; `features [1, 64, 2999]` с нулевым хвостом + `length [1]` Int32.
+- [ ] `[new]` Нарезка `> 480_000`: silence valley в 25–30 с куска, окно 1600 / шаг 800, разрез по центру тихого окна; склейка через `" "`.
+- [ ] `[new]` macOS 15.0+ для CoreML8-весов (`specificationVersion = 9`): `GigaAMModelCatalog.isRuntimeSupported == false` → `GigaAMModelRuntime.transcribe` / `LiveGigaAMCoreMLBackend.init` бросают `localModelInvalid("On-device GigaAM-v4 requires macOS 15 or newer.")` до загрузки моделей и без сети; сборка остаётся под `macosx13.0`.
+- [ ] `[new]` `GigaAMModelRuntime`: таймер авто-выгрузки 300 c отменяется в начале `transcribe` (и `prewarmIfNeeded`) и перепланируется после завершения; устаревший таймер (другое поколение) не выгружает модели; поля `idleTimerGeneration: UInt64` / `activeTranscriptions: Int`, новый таймер в `defer` только при `activeTranscriptions == 0`.
+- [ ] `[new]` RNN-T: `validFrames` по формуле §8.5; стартовый `DecoderStep(1024, zeros)`; blank → следующий `t` без `DecoderStep`; ≤ 10 символов на шаг; `Task.checkCancellation()` на каждом `t`; все `MLMultiArray` по `strides`; токенайзер 1024 / skip `<unk>` / `▁ → " "`.
+
+---
+
+## Новые сущности / New Entities
+
+| Сущность | Раздел |
+|---|---|
+| `AIProvider.onDevice`, `AIProvider.onDeviceBatchModel`, параметр `onDeviceLLMBackend` у `skipsLLMCleanup` `[new]` | §1.1 |
+| `enum OnDeviceLLMBackend` (`on_device_llm_backend`) `[new]` | §1.1 |
+| `GigaAMModelCatalog` (`handlesModel(_:)`, константы mel/RNN-T, `minimumTimeoutSeconds`) `[new]` | §1, §1.1, §3.2, §8 |
+| `GigaAMModelCatalog.minimumMacOSMajorVersion = 15`, `isRuntimeSupported(osMajorVersion:)`, `isRuntimeSupported` `[new]` | §8.4, §8.7 |
+| Отмена таймера авто-выгрузки в начале `GigaAMModelRuntime.transcribe(fileURL:computeMode:)` (поколение таймера) `[new]` | §8.7 |
+| `GigaAMModelRuntime`: `private var idleTimerGeneration: UInt64`, `private var activeTranscriptions: Int` `[new]` | §8.7 |
+| `GigaAMComputeMode` (`gigaam_compute_mode`) `[new]` | §3.1, §8.4 |
+| `GigaAMMelExtractor` (`loadSamples(from:)`, `chunkRanges(for:)`, `logMelSpectrogram(_:)`, `features(for:)`), `GigaAMMelFeatures` `[new]` | §8.1–8.3 |
+| `GigaAMCoreMLBackend`, `LiveGigaAMCoreMLBackend`, `GigaAMTranscriber` (`greedyDecode`, `validEncodedFrames`), `GigaAMModelRuntime` (`shared`, `transcribe(fileURL:computeMode:)`, `prewarmIfNeeded(computeMode:)`, `unload()`) `[new]` | §3.4, §8.4–8.7 |
+| `GigaAMTokenizer` (`decode(_:)`) `[new]` | §8.6 |
+| параметр `gigaAMComputeMode` у `TranscriptionService.init`, `transcriptionAttempts(forModel:)`, `effectiveTimeoutSeconds(forModel:configuredSeconds:)` `[new]` | §3.1–3.3 |
+| `TranscriptionService.timeoutError(forModel:timeoutSeconds:)` `[new]` | §3.3.1, §3.9, §8.7 |
+| `TranscriptionError.localModelNotInstalled` / `.localModelInvalid(String)` / `.localInferenceFailed(String)`, `TranscriptionError.isLocalModelError` `[new]` | §3.3, §3.9, §8.7 |

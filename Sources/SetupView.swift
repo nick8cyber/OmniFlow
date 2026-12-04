@@ -78,6 +78,7 @@ struct SetupView: View {
     @State private var testRecorder: AudioRecorder?
     @State private var testLevelCancellable: AnyCancellable?
     @State private var testMicPulsing = false
+    @State private var gigaAMModelState: GigaAMModelState = .notInstalled
 
     @AppStorage("overlay_display_id") private var overlayDisplayID = 0
 
@@ -95,6 +96,9 @@ struct SetupView: View {
                 .background(Color(nsColor: .windowBackgroundColor))
         }
         .onAppear(perform: initialize)
+        .onReceive(appState.gigaAMModelManager.$state) { newState in
+            gigaAMModelState = newState
+        }
         .onDisappear {
             permissionsPollTimer.upstream.connect().cancel()
             appState.resumeHotkeyMonitoringAfterShortcutCapture()
@@ -152,6 +156,8 @@ struct SetupView: View {
         micPermissionGranted = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         accessibilityGranted = AXIsProcessTrusted()
         screenRecordingGranted = appState.hasScreenCapturePermission()
+        appState.gigaAMModelManager.refreshState()
+        gigaAMModelState = appState.gigaAMModelManager.state
     }
 
     // welcome
@@ -176,67 +182,82 @@ struct SetupView: View {
     // provider
 
     private var providerStep: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Image(systemName: "cpu")
-                .font(.system(size: 56))
-                .foregroundColor(.accentColor)
-            Text("Choose Provider")
-                .font(.largeTitle.bold())
-            Text("Pick the API family your key belongs to — the fields adapt. Gemini handles transcription and cleanup with one key; OpenAI-compatible providers run a separate cleanup model.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-            ProviderCardPair(selection: Binding(
-                get: { appState.aiProvider },
-                set: { appState.setAIProvider($0) }))
-            HStack(spacing: 8) {
-                SecureField(appState.aiProvider == .gemini ? "Paste your Gemini API key" : "Paste your API key",
-                            text: $apiKeyInput)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: NSFont.systemFontSize(for: .small), design: .monospaced))
-                    .onChange(of: apiKeyInput) { _ in
-                        keyValidationError = nil
-                        keyValidationDetail = nil
-                        providerUnreachable = false
-                    }
-                if appState.aiProvider == .gemini {
-                    Text("aistudio.google.com → Get API key")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            if let keyValidationError {
-                Text(keyValidationError)
-                    .font(.caption)
-                    .foregroundColor(providerUnreachable ? .orange : .red)
-            }
-            if providerUnreachable, let keyValidationDetail {
-                Text(keyValidationDetail)
-                    .font(.caption2)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Image(systemName: "cpu")
+                    .font(.system(size: 48))
+                    .foregroundColor(.accentColor)
+                Text("Choose Provider")
+                    .font(.largeTitle.bold())
+                Text("Pick an API provider or run speech recognition entirely on this Mac — no API key needed for On-Device mode.")
+                    .font(.callout)
                     .foregroundStyle(.secondary)
-            }
-            Button {
-                showsProviderSheet = true
-            } label: {
-                HStack {
-                    Image(systemName: "slider.horizontal.3")
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Advanced Provider Settings")
-                            .font(.callout.weight(.semibold))
-                        Text("Base URL and model IDs")
+                ProviderCardPair(selection: Binding(
+                    get: { appState.aiProvider },
+                    set: { appState.setAIProvider($0) }))
+                if appState.aiProvider == .onDevice {
+                    if GigaAMModelCatalog.isRuntimeSupported {
+                        SettingsCard(title: "On-Device Model", icon: "waveform.and.mic") {
+                            GigaAMModelCardContent(manager: appState.gigaAMModelManager)
+                        }
+                    } else {
+                        InfoBanner(icon: "exclamationmark.triangle.fill",
+                                   text: GigaAMModelCatalog.unsupportedRuntimeMessage,
+                                   kind: .warning)
+                    }
+                } else {
+                    HStack(spacing: 8) {
+                        SecureField(appState.aiProvider == .gemini ? "Paste your Gemini API key" : "Paste your API key",
+                                    text: $apiKeyInput)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: NSFont.systemFontSize(for: .small), design: .monospaced))
+                            .onChange(of: apiKeyInput) { _ in
+                                keyValidationError = nil
+                                keyValidationDetail = nil
+                                providerUnreachable = false
+                            }
+                        if appState.aiProvider == .gemini {
+                            Text("aistudio.google.com → Get API key")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    if let keyValidationError {
+                        Text(keyValidationError)
                             .font(.caption)
+                            .foregroundColor(providerUnreachable ? .orange : .red)
+                    }
+                    if providerUnreachable, let keyValidationDetail {
+                        Text(keyValidationDetail)
+                            .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
-                    Spacer()
-                    Image(systemName: "arrow.up.right.square")
-                        .foregroundStyle(.secondary)
                 }
-                .padding(12)
-                .background(RoundedRectangle(cornerRadius: 8)
-                    .fill(Color(nsColor: .controlBackgroundColor)))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.08), lineWidth: 1))
+                Button {
+                    showsProviderSheet = true
+                } label: {
+                    HStack {
+                        Image(systemName: "slider.horizontal.3")
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Advanced Provider Settings")
+                                .font(.callout.weight(.semibold))
+                            Text(appState.aiProvider == .onDevice
+                                 ? "Performance profile and optional LLM backend"
+                                 : "Base URL and model IDs")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "arrow.up.right.square")
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(12)
+                    .background(RoundedRectangle(cornerRadius: 8)
+                        .fill(Color(nsColor: .controlBackgroundColor)))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.08), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
-            Spacer()
         }
         .sheet(isPresented: $showsProviderSheet) {
             SetupProviderSettingsSheet()
@@ -712,16 +733,24 @@ struct SetupView: View {
             Spacer()
             switch currentStep {
             case .provider:
-                if providerUnreachable {
-                    Button("Continue Offline") {
-                        continueWithoutValidation()
+                if appState.aiProvider == .onDevice {
+                    Button("Continue") {
+                        advance()
                     }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!GigaAMModelCatalog.isRuntimeSupported || gigaAMModelState != .ready)
+                } else {
+                    if providerUnreachable {
+                        Button("Continue Offline") {
+                            continueWithoutValidation()
+                        }
+                    }
+                    Button(isValidatingKey ? "Validating..." : "Continue") {
+                        validateAndContinue()
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isValidatingKey)
                 }
-                Button(isValidatingKey ? "Validating..." : "Continue") {
-                    validateAndContinue()
-                }
-                .keyboardShortcut(.defaultAction)
-                .disabled(apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isValidatingKey)
             case .personalize:
                 Button("Continue") {
                     appState.customVocabulary = customVocabularyDraft.trimmingCharacters(in: .whitespacesAndNewlines)

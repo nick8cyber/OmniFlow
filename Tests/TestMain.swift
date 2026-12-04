@@ -9,6 +9,7 @@ struct OmniFlowTests {
         AppSettingsDefaultsTests.run()
         GeminiLiveTranscriptionTests.run()
         GeminiTranscriptionTests.run()
+        GigaAMTests.run()
         LiveAudioLevelNormalizerTests.run()
         LiveFinishDecisionTests.run()
         LiveTranscriptAccumulatorTests.run()

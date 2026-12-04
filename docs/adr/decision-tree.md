@@ -11,6 +11,10 @@ flowchart TD
     G -- речь есть --> P{ai_provider<br/>ADR-0006}
     P -- gemini --> LIVE{Live включён?}
     P -- openai-compatible --> RT[OpenAI Realtime / батч<br/>спека 10 §3, §5]
+    P -- "onDevice [new]" --> LOC["GigaAM-v4 CoreML локально<br/>без WebSocket, 1 попытка<br/>ADR-0012, спека 10 §8"]
+    LOC --> OB{"OnDeviceLLMBackend [new]"}
+    OB -- none --> OUTL["Вставка как есть<br/>.builtInProviderCleanup<br/>без контекста/Edit/перевода"]
+    OB -- "gemini / openAICompatible" --> M
     LIVE -- да --> LF[Адаптивный финиш<br/>ADR-0002]
     LIVE -- нет --> B[Gemini batch<br/>спека 10 §4]
     LF --> R{Live дал текст?}
@@ -28,6 +32,7 @@ flowchart TD
     FF --> RECOVER[История: Retry / Paste Last Recording]
     LLM -- ok --> OUT2[Вставка очищенного]
     OUT --> PB["Буфер .currentHostOnly<br/>без чтения Handoff, ADR-0011"]
+    OUTL --> PB
     OUT2 --> PB
     PB --> GATE{Гейт цели вставки<br/>ADR-0009}
     GATE -- "фокус на месте / выделение совпало" --> V[Cmd+V / Ctrl+V]
@@ -48,3 +53,14 @@ flowchart TD
 | Показывать ли GitHub-промо/звёзды в UI? | 0008 | Нет |
 | Вставлять ли вслепую? | 0009 | Нет — гейт цели: фокус + выделение перечитываются перед нажатием |
 | Синхронизировать ли временный буфер диктовки через Handoff? | 0011 | Нет — .currentHostOnly + writeObjects; remote Universal Clipboard и lazy promises не снэпшотятся |
+| Можно ли диктовать без ключа и сети? `[new]` | 0012 | Да — `AIProvider.onDevice` `[new]`: GigaAM-v4 через CoreML на Mac, аудио не уходит с машины |
+| Прогонять ли локальный транскрипт через LLM? `[new]` | 0012 | Только при `OnDeviceLLMBackend` `[new]` = `gemini` / `openAICompatible`; при `none` — нет, пунктуация и регистр встроены в модель |
+| Что делают Edit Mode / Output Language / Context без LLM-бэкенда? `[new]` | 0012 / 0009 | Edit Mode — сразу ошибка без сети и без вставки; перевод пропускается (фолбэк на исходник); контекст не снимается |
+| Ставить ли веса без проверки целостности? `[new]` | 0012 | Нет — размер + SHA-256 всех 11 файлов (`483_142_745` B) до `MLModel.compileModel(at:)` |
+| CPU или Neural Engine? `[new]` | 0012 | Дефолт `GigaAMComputeMode.cpuExact` `[new]`; `.neuralEngine` — только энкодер, голова RNN-T всегда на CPU |
+
+## Новые сущности / New Entities
+
+- `AIProvider.onDevice` `[new]` — ветка `onDevice` диаграммы (ADR-0012).
+- `enum OnDeviceLLMBackend` `[new]` — узел выбора LLM-бэкенда.
+- `enum GigaAMComputeMode` `[new]` — профиль CPU / Neural Engine.

@@ -21,6 +21,9 @@ enum TranscriptionError: LocalizedError {
     case audioPreparationFailed(String)
     case emptyTranscript
     case httpStatus(Int, String)
+    case localModelNotInstalled
+    case localModelInvalid(String)
+    case localInferenceFailed(String)
 
     var errorDescription: String? {
         switch self {
@@ -42,6 +45,21 @@ enum TranscriptionError: LocalizedError {
             return "The provider returned an empty transcript."
         case .httpStatus(_, let message):
             return message
+        case .localModelNotInstalled:
+            return "The on-device GigaAM-v4 model is not installed. Download it in Settings → AI Provider."
+        case .localModelInvalid(let message):
+            return "On-device model files are invalid: \(message). Delete and download the model again in Settings → AI Provider."
+        case .localInferenceFailed(let message):
+            return "On-device transcription failed: \(message)"
+        }
+    }
+
+    var isLocalModelError: Bool {
+        switch self {
+        case .localModelNotInstalled, .localModelInvalid, .localInferenceFailed:
+            return true
+        default:
+            return false
         }
     }
 }
@@ -53,26 +71,32 @@ class TranscriptionService {
     private let language: String?
     private let customVocabulary: String
     private let geminiTranscriptionMode: GeminiTranscriptionMode
+    private let gigaAMComputeMode: GigaAMComputeMode
 
     init(apiKey: String,
          baseURL: String = "https://api.groq.com/openai/v1",
          transcriptionModel: String = "whisper-large-v3",
          language: String? = nil,
          customVocabulary: String = "",
-         geminiTranscriptionMode: GeminiTranscriptionMode = .smart) throws {
+         geminiTranscriptionMode: GeminiTranscriptionMode = .smart,
+         gigaAMComputeMode: GigaAMComputeMode = .cpuExact) throws {
         self.apiKey = apiKey
         var model = transcriptionModel.trimmingCharacters(in: .whitespacesAndNewlines)
         if model.isEmpty {
             model = "whisper-large-v3"
         }
         self.transcriptionModel = model
-        var resolvedBaseURL = baseURL
-        if GeminiTranscription.handlesModel(model) {
-            // Gemini does not speak the OpenAI /audio/transcriptions protocol — swap
-            // the (typically Groq) host without making the user edit settings.
-            resolvedBaseURL = GeminiTranscription.resolvedBaseURL(from: baseURL)
+        if GigaAMModelCatalog.handlesModel(model) {
+            self.baseURL = ""
+        } else {
+            var resolvedBaseURL = baseURL
+            if GeminiTranscription.handlesModel(model) {
+                // Gemini does not speak the OpenAI /audio/transcriptions protocol — swap
+                // the (typically Groq) host without making the user edit settings.
+                resolvedBaseURL = GeminiTranscription.resolvedBaseURL(from: baseURL)
+            }
+            self.baseURL = try Self.normalizedBaseURL(from: resolvedBaseURL)
         }
-        self.baseURL = try Self.normalizedBaseURL(from: resolvedBaseURL)
         if let language = language {
             let trimmed = language.trimmingCharacters(in: .whitespacesAndNewlines)
             self.language = trimmed.isEmpty ? nil : trimmed
@@ -81,6 +105,7 @@ class TranscriptionService {
         }
         self.customVocabulary = customVocabulary
         self.geminiTranscriptionMode = geminiTranscriptionMode
+        self.gigaAMComputeMode = gigaAMComputeMode
     }
 
     private var transcriptionTimeoutSeconds: TimeInterval {
@@ -94,8 +119,29 @@ class TranscriptionService {
     /// response).
     static let transcriptionAttempts = 3
 
+    static func transcriptionAttempts(forModel model: String) -> Int {
+        GigaAMModelCatalog.handlesModel(model) ? 1 : transcriptionAttempts
+    }
+
+    static func effectiveTimeoutSeconds(forModel model: String,
+                                        configuredSeconds: TimeInterval) -> TimeInterval {
+        if GigaAMModelCatalog.handlesModel(model) {
+            return max(configuredSeconds, GigaAMModelCatalog.minimumTimeoutSeconds)
+        }
+        return configuredSeconds
+    }
+
+    static func timeoutError(forModel model: String,
+                             timeoutSeconds: TimeInterval) -> TranscriptionError {
+        if GigaAMModelCatalog.handlesModel(model) {
+            return .localInferenceFailed("Transcription timed out — try again.")
+        }
+        return .transcriptionTimedOut(timeoutSeconds)
+    }
+
     func transcribe(fileURL: URL) async throws -> String {
-        try await Self.transcribeWithRetries { [self] in
+        let attempts = Self.transcriptionAttempts(forModel: transcriptionModel)
+        return try await Self.transcribeWithRetries(attempts: attempts) { [self] in
             try await transcribeAttempt(fileURL: fileURL)
         }
     }
@@ -138,7 +184,8 @@ class TranscriptionService {
             return true
         case .httpStatus(let status, _):
             return status >= 500
-        case .invalidBaseURL, .audioPreparationFailed:
+        case .invalidBaseURL, .audioPreparationFailed,
+             .localModelNotInstalled, .localModelInvalid, .localInferenceFailed:
             return false
         case nil:
             return error is URLError
@@ -146,7 +193,10 @@ class TranscriptionService {
     }
 
     private func transcribeAttempt(fileURL: URL) async throws -> String {
-        let timeoutSeconds = transcriptionTimeoutSeconds
+        let timeoutSeconds = Self.effectiveTimeoutSeconds(forModel: transcriptionModel,
+                                                          configuredSeconds: transcriptionTimeoutSeconds)
+        let timeoutError = Self.timeoutError(forModel: transcriptionModel,
+                                             timeoutSeconds: timeoutSeconds)
         let race = TranscriptionTimeoutRaceState()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -157,7 +207,7 @@ class TranscriptionService {
                         race.finish(.success(transcript))
                     } catch {
                         if let urlError = error as? URLError, urlError.code == .timedOut {
-                            race.finish(.failure(TranscriptionError.transcriptionTimedOut(timeoutSeconds)))
+                            race.finish(.failure(timeoutError))
                         } else {
                             race.finish(.failure(error))
                         }
@@ -166,7 +216,7 @@ class TranscriptionService {
                 let timerTask = Task<Void, Never> {
                     try? await Task.sleep(nanoseconds: UInt64(max(0, timeoutSeconds) * 1_000_000_000))
                     guard !Task.isCancelled else { return }
-                    race.finish(.failure(TranscriptionError.transcriptionTimedOut(timeoutSeconds)))
+                    race.finish(.failure(timeoutError))
                 }
                 race.register([uploadTask, timerTask])
             }
@@ -283,6 +333,10 @@ class TranscriptionService {
     // MARK: - Batch routing
 
     private func transcribeAudio(fileURL: URL) async throws -> String {
+        if GigaAMModelCatalog.handlesModel(transcriptionModel) {
+            return try await GigaAMModelRuntime.shared.transcribe(fileURL: fileURL,
+                                                                 computeMode: gigaAMComputeMode)
+        }
         if GeminiTranscription.handlesModel(transcriptionModel) {
             return try await transcribeWithGemini(fileURL: fileURL)
         }

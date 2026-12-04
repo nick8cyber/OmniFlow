@@ -53,6 +53,11 @@
 | `Sources/RealtimeTranscriptionService.swift` | `final class RealtimeTranscriptionService: RealtimeTranscriptBackend` — OpenAI-совместимый realtime WebSocket (`session.update` → `input_audio_buffer.append` → `input_audio_buffer.commit` → события `conversation.item.input_audio_transcription.*`). `static deriveWebSocketURL(baseURL:model:language:)`. | Foundation, os.log |
 | `Sources/GeminiLiveTranscription.swift` | `enum GeminiLiveTranscription` — проводной формат Gemini Live API (`setup` / `realtimeInput` / `serverContent`): `handlesModel`, `socketURL`, `setupMessage`, `audioMessage`, `audioStreamEndMessage`, `normalizedModelPath`, `parseServerFrame`. | Foundation |
 | `Sources/GeminiLiveTranscriptionService.swift` | `final class GeminiLiveTranscriptionService: RealtimeTranscriptBackend` — Gemini Live WebSocket, sibling `RealtimeTranscriptionService` с идентичной поверхностью. | Foundation, os.log |
+| `Sources/GigaAMModelCatalog.swift` `[new]` | `enum GigaAMModelCatalog` `[new]` (id `"gigaam-v4-e2e-rnnt"`, ревизия HF, манифест 11 файлов, константы mel/RNN-T, `handlesModel(_:)`), `struct GigaAMArtifactFile` `[new]`, `enum GigaAMComputeMode` `[new]` (`cpuExact` / `neuralEngine`). Чистая логика без AppKit/SwiftUI. | Foundation, CoreML |
+| `Sources/GigaAMMelExtractor.swift` `[new]` | `enum GigaAMMelExtractor` `[new]` — чтение WAV → 16 кГц mono `Float32`, нарезка `> 480_000` отсчётов по silence valley, log-mel 64×≤2999 (спека 10 §8.3); `struct GigaAMMelFeatures` `[new]`. | AVFoundation, Accelerate, CoreML |
+| `Sources/GigaAMTokenizer.swift` `[new]` | `struct GigaAMTokenizer` `[new]` — `tokens.json` (1024 SentencePiece-куска) → текст. | Foundation |
+| `Sources/GigaAMTranscriber.swift` `[new]` | `protocol GigaAMCoreMLBackend` `[new]`, `final class LiveGigaAMCoreMLBackend` `[new]` (3 `MLModel`), `enum GigaAMTranscriber` `[new]` (жадный RNN-T, stride-safe `MLMultiArray`), `actor GigaAMModelRuntime` `[new]` (загрузка/прогрев/выгрузка). | CoreML, Foundation |
+| `Sources/GigaAMModelManager.swift` `[new]` | `final class GigaAMModelManager: ObservableObject` `[new]` — скачивание 11 артефактов, SHA-256 до `MLModel.compileModel(at:)`, компиляция, `install_receipt.json`, удаление; `enum GigaAMModelState: Equatable` `[new]` (спека 22 §4a). | Foundation, CoreML, CryptoKit, Combine |
 
 ### 1.5 Пост-обработка и контекст
 
@@ -102,7 +107,7 @@
 | `Sources/Settings/*.swift` (по файлу на вкладку) + `Sources/UITheme.swift` | Окно настроек 780×540: корень `SettingsView` (сайдбар 188 по `SettingsTab`), вкладки `GeneralSettingsView`, `DictationSettingsView`, `AIProviderSettingsView`, `ProcessingSettingsView`, `VoiceMacrosSettingsView`, `RunLogView` (History; + `RunLogEntryView`, `PipelineStepView`, `AudioPlayerView`, `AudioPlayerDelegate`, `FlowLayout`), `DebugSettingsView`; общие поля провайдера (`ProviderSettingsFields` → `GeminiProviderFields` / `OpenAIProviderFields`) в `SettingsShared.swift`; UI-кит в `UITheme.swift` (`SettingsCard`, `FormRow`, `InfoBanner`, `CopyButton`, `EmptyStateView`, `FnAdviceBanner`, `ProviderCard( Pair)`, `OverlayPreviewCard`, `BrandHeader`). | `@EnvironmentObject AppState` (`UpdateManager.shared` в General) |
 | `Sources/SetupView.swift` | `struct SetupView: View` (`onComplete: () -> Void`) — визард из 7 шагов: Welcome → Choose Provider (`ProviderCardPair` + ключ + провайдер-зависимая валидация, `SetupProviderSettingsSheet`) → Permissions (3 разрешения на одном экране, поллинг 1 c) → Shortcuts (`DictationShortcutEditor`) → Personalize (Edit Mode, словарь, логин, экран оверлея) → Test (`SetupTestHotkeyHarness`) → All Set. | `@EnvironmentObject AppState`, `@StateObject SetupTestHotkeyHarness` |
 | `Sources/ModelDropdownView.swift` | `struct ModelDropdownView: View` — выпадающий список моделей из каталогов `ModelConfiguration` (llm/vision/transcription + провайдер-специфичные списки) с «Custom…»-эскейпом. | — |
-| `Sources/AIProvider.swift` | `enum AIProvider: String` (`gemini` / `openAICompatible`) — развилка провайдера: заголовки/иконки, `skipsLLMCleanup(geminiTranscriptionMode:)`, миграция из `transcription_model`, `adjustedBatchModel`/`adjustedLiveModel`, `geminiValidationBaseURL`; `enum GeminiTranscriptionMode: String` (`smart`/`verbatim`) — режим транскрипции Gemini (`liveWireValue`/`batchWireValue`, ADR-0010). | Foundation |
+| `Sources/AIProvider.swift` | `enum AIProvider: String` (`gemini` / `openAICompatible` / `onDevice` `[new]`) — развилка провайдера: заголовки/иконки, `skipsLLMCleanup(geminiTranscriptionMode:onDeviceLLMBackend:)` (параметр `onDeviceLLMBackend` `[new]`, без дефолта), `hasLLMBackend(onDeviceLLMBackend:)` `[new]`, миграция из `transcription_model`, `adjustedBatchModel`/`adjustedLiveModel`/`adjustedLLMModel`, `geminiValidationBaseURL`, `onDeviceBatchModel` `[new]`; `enum GeminiTranscriptionMode: String` (`smart`/`verbatim`) — режим транскрипции Gemini (`liveWireValue`/`batchWireValue`, ADR-0010); `enum OnDeviceLLMBackend: String` `[new]` (`none`/`gemini`/`openAICompatible`, ADR-0012). | Foundation, `GigaAMModelCatalog` `[new]` |
 
 ### 1.9 Уведомления между слоями
 
@@ -178,6 +183,10 @@ extension Notification.Name {
 | `GeminiTranscription.customVocabularyLimit` | `1000` | Максимум терминов в запросе |
 | `TranscriptionResponseParser.hallucinationNoSpeechThreshold` | `0.1` | Порог `no_speech_prob` |
 | `LiveAudioLevelNormalizer` | `minimumRMS 0.00001`, `minSpanDB 18`, `peakHeadroomDB 8`, `speechGateMarginDB 3`, `minimumVisibleActiveLevel 0.12`, `noiseGateNormalizedThreshold 0.06`, `floorRiseWindowDB 4`, `floorFallBlend 0.12`, `floorRiseBlend 0.02`, `peakAttackBlend 0.55`, `peakReleaseBlend 0.04`, `displayAttackBlend 0.45`, `displayReleaseBlend 0.12`; старт: `noiseFloorDB -55`, `peakCeilingDB -37` | |
+| `GigaAMModelCatalog.idleUnloadSeconds` `[new]` | `300` c | Выгрузка CoreML-моделей GigaAM после простоя (§4.14) |
+| `GigaAMModelCatalog.minimumTimeoutSeconds` `[new]` | `60` c | Эффективный таймаут локальной модели = `max(transcriptionTimeoutSeconds, 60)` |
+| `GigaAMModelCatalog.totalByteCount` `[new]` | `483_142_745` B (11 файлов) | Суммарный размер артефактов (спека 22 §4a) |
+| `GigaAMModelCatalog.maxWindowSamples` `[new]` | `480_000` (30 c при 16 кГц) | Окно энкодера; длиннее — нарезка по silence valley (спека 10 §8.2) |
 
 ### 2.2 UserDefaults-ключи (все, с дефолтами при отсутствии ключа)
 
@@ -215,7 +224,10 @@ extension Notification.Name {
 | `show_menu_bar_icon` (AppStorage) | Bool | `true` |
 | `force_http2_transcription` | — | **удаляется** в `init()` (устаревший) |
 | `overlay_display_id` | Int | `0` (читает RecordingOverlayManager) |
-| `ai_provider` | String rawValue `gemini` / `openAICompatible` | миграция из `transcription_model` (содержит `gemini` → `gemini`) |
+| `ai_provider` | String rawValue `gemini` / `openAICompatible` / `onDevice` `[new]` | миграция из `transcription_model` (содержит `gemini` → `gemini`; `GigaAMModelCatalog.handlesModel` `[new]` → `onDevice`) |
+| `on_device_llm_backend` `[new]` | String rawValue `none` / `gemini` / `openAICompatible` (`OnDeviceLLMBackend` `[new]`) | `none`; неизвестное значение → `none` |
+| `gigaam_compute_mode` `[new]` | String rawValue `cpuExact` / `neuralEngine` (`GigaAMComputeMode` `[new]`) | `cpuExact`; неизвестное значение → `cpuExact` |
+| `gemini_transcription_mode` | String rawValue `smart` / `verbatim` | `smart` |
 | `transcription_timeout_seconds`, `post_processing_timeout_seconds`, `context_request_timeout_seconds` | Double | `0` → используется 20 |
 | `keychain_migration_done` | String в `.settings` | маркер миграции Keychain→файл |
 | `updateLastCheckDate`, `updateAutoCheckEnabled`(деф. true), `updateSkippedVersion`, `updateLastPostTranscriptionReminderVersion`, `updateLastPostTranscriptionReminderDate`, `llm_cooldown_expiry_<model>` | см. UpdateManager / LLMCooldownManager | |
@@ -266,6 +278,10 @@ extension Notification.Name {
 | `soundVolume` | Float | UserDefaults |
 | `voiceMacros` | `[VoiceMacro]` | JSON-encode в UserDefaults + `precomputeMacros()` |
 | `launchAtLogin` | Bool | `setLaunchAtLogin` → `SMAppService.mainApp.register()/unregister()`; при ошибке — откат к фактическому статусу |
+| `aiProvider` | `AIProvider` | UserDefaults `ai_provider`; смена только через `setAIProvider(_:)` (согласование моделей; уход с `.onDevice` `[new]` → `GigaAMModelRuntime.shared.unload()` `[new]`) |
+| `geminiTranscriptionMode` | `GeminiTranscriptionMode` | UserDefaults `gemini_transcription_mode` |
+| `onDeviceLLMBackend` `[new]` | `OnDeviceLLMBackend` `[new]` | UserDefaults `on_device_llm_backend`; при `aiProvider == .onDevice` — согласование LLM-моделей через `AIProvider.adjustedLLMModel(current:provider:fallback:)` с `provider = onDeviceLLMBackend.llmProvider` `[new]` (при `none` модели не трогаются), `rebuildContextService()`, `refreshAvailableModels()` |
+| `gigaAMComputeMode` `[new]` | `GigaAMComputeMode` `[new]` | UserDefaults `gigaam_compute_mode`; `GigaAMModelRuntime.shared.unload()` `[new]` (следующий прогрев загрузит модели с новыми `MLComputeUnits`) |
 
 **Runtime-состояние (без persist):**
 
@@ -282,7 +298,7 @@ extension Notification.Name {
 | `isDebugOverlayActive` | Bool | Debug-режим оверлея |
 | `selectedSettingsTab` | `SettingsTab?` | Активная вкладка настроек (дефолт `.general`) |
 | `pipelineHistory` | `[PipelineHistoryItem]` | Зеркало `PipelineHistoryStore` (новые сверху) |
-| `debugStatusMessage` | String | Внутренний статус прогона: `"Idle"`, `"Preparing audio"`, `"Transcribing audio"`, `"Running post-processing"`, `"Done"`, `"Cancelled"`, `"Edit mode requires selected text"`, `"Edit mode modifier conflicts with dictation shortcuts"`; попадает в `PipelineHistoryItem.debugStatus` (`"Retried"`, `"Retry failed"` при retry) |
+| `debugStatusMessage` | String | Внутренний статус прогона: `"Idle"`, `"Preparing audio"`, `"Transcribing audio"`, `"Running post-processing"`, `"Done"`, `"Cancelled"`, `"Edit mode requires selected text"`, `"Edit mode requires an LLM backend"` `[new]`, `"Edit mode modifier conflicts with dictation shortcuts"`; попадает в `PipelineHistoryItem.debugStatus` (`"Retried"`, `"Retry failed"` при retry) |
 | `debugShowsUpdateReminderAfterDictation` | Bool | Debug-переключатель для оверлея обновления |
 | `lastRawTranscript` / `lastPostProcessedTranscript` / `lastPostProcessingPrompt` / `lastPostProcessingStatus` / `lastContextSummary` | String | Дебаг последнего прогона |
 | `lastContextScreenshotDataURL` | String? | data URL скриншота |
@@ -301,7 +317,10 @@ extension Notification.Name {
 `transcribingAudioFileName`, `precomputedMacros`, `automaticTerminationDisabled`,
 `shouldMonitorHotkeys`, `isCapturingShortcut`, `accessibilityTimer`, `audioLevelCancellable`,
 `debugOverlayTimer`, `recordingInitializationTimer`, `audioDeviceObservers`,
-`needsMicrophoneRefreshAfterRecording`, `hasShownScreenshotPermissionAlert`.
+`needsMicrophoneRefreshAfterRecording`, `hasShownScreenshotPermissionAlert`,
+`let gigaAMModelManager: GigaAMModelManager` `[new]` (ObservableObject со
+состоянием установки локальной модели; UI наблюдает его напрямую,
+спека 30 §6.4).
 
 ### 2.4 Фазы и значения statusText
 
@@ -407,9 +426,26 @@ private enum SessionIntent {
      `rejectInvalidCommandModeModifier(triggerMode:message:)` и `nil` (старт отменяется);
   3. `!manualCommandRequested` → `.dictation`;
   4. выделенного текста нет → `rejectCommandModeSelectionRequirement(triggerMode:)` и `nil`;
-  5. иначе `.command(invocation: .manual, selectedText: <raw>)`.
+  5. `[new]` `aiProvider == .onDevice && onDeviceLLMBackend == .none`
+     (`!aiProvider.hasLLMBackend(onDeviceLLMBackend:)`) →
+     `rejectCommandModeLLMBackendRequirement(triggerMode:)` `[new]` и `nil`;
+  6. иначе `.command(invocation: .manual, selectedText: <raw>)`.
 
-Оба reject-метода: сбрасывают интент в `.dictation`, `activeRecordingTriggerMode = nil`,
+`[new]` То же правило для `.automatic`: если по выделению вышло бы
+`.command(invocation: .automatic, …)`, но `!aiProvider.hasLLMBackend(onDeviceLLMBackend:)` —
+`rejectCommandModeLLMBackendRequirement(triggerMode:)` и `nil`. Проверка идёт
+**до начала записи**: `prepareRecordingStart` возвращает `false`, микрофон не
+открывается, звук не глушится, сетевых вызовов и вставки нет.
+`rejectCommandModeLLMBackendRequirement(triggerMode:)` `[new]` — по образцу
+`rejectCommandModeSelectionRequirement` (`Sources/AppState.swift:1150`):
+`currentSessionIntent = .dictation`, `activeRecordingTriggerMode = nil`,
+`cancelPendingShortcutStart()`, `errorMessage` = `statusText` = тост
+`overlayManager.showError` = `"Edit Mode needs an LLM backend — select one in Settings → AI Provider."`,
+`debugStatusMessage = "Edit mode requires an LLM backend"`,
+`shortcutSessionController.reset()`, звук `Basso`,
+`scheduleReadyStatusReset(after: 2, matching: [<тот же текст>])`.
+
+Все reject-методы (`rejectInvalidCommandModeModifier`, `rejectCommandModeSelectionRequirement`, `rejectCommandModeLLMBackendRequirement` `[new]`): сбрасывают интент в `.dictation`, `activeRecordingTriggerMode = nil`,
 чистят pending-снапшот/флаг, ставят `errorMessage`/`statusText`/`debugStatusMessage`
 (§2.4), `shortcutSessionController.reset()`, при `.toggle` — `cancelPendingShortcutStart()`,
 играют `Basso`, ставят сброс статуса через 2 c (matching: собственный statusText).
@@ -432,7 +468,9 @@ private enum SessionIntent {
      return false;
    - snapshot выделения: переданный либо `contextService.collectSelectionSnapshot()`;
      `manualCommandRequested` — переданный либо проверка текущих модификаторов хоткея;
-   - `resolveSessionIntent(...)` (§2.6); nil → false;
+   - `resolveSessionIntent(...)` (§2.6); nil → false (`[new]` сюда же попадает отказ
+     Edit Mode без LLM-бэкенда — `rejectCommandModeLLMBackendRequirement`; шаги 4–6 не
+     выполняются, запись не запускается);
    - если интент — command mode: `ensureScreenCaptureAccess()` → если
      `CGPreflightScreenCaptureAccess()` false:
      `errorMessage = "Screen recording permission not granted. Enable in System Settings > Privacy & Security > Screen Recording."`,
@@ -476,6 +514,13 @@ private enum SessionIntent {
      иначе `overlayManager.showRecording(...)`; `playAlertSound(named: "Tink")`;
    - `audioRecorder.onRecordingFailure` (main): `handleRecordingFailure(error)`;
    - `startRealtimeStreamingIfEnabled()` (§3.3);
+   - **прогрев локальной модели** `[new]`: если
+     `GigaAMModelCatalog.handlesModel(transcriptionModel)` `[new]` и
+     `gigaAMModelManager.state == .ready` `[new]` —
+     `Task.detached(priority: .utility) { await GigaAMModelRuntime.shared.prewarmIfNeeded(computeMode: gigaAMComputeMode) }`
+     (`[new]`, не ждётся и не блокирует старт записи; ошибка прогрева
+     только логируется статичным сообщением — при транскрипции модель
+     загружается снова и ошибка уходит в обычный путь §2.10);
    - `DispatchQueue.global(qos: .userInitiated).async`: `try audioRecorder.startRecording(deviceUID: selectedMicrophoneID)`
      (рекордер сам выбирает устройство, дефолт-фолбэк, логи); при успехе (main, guard
      `isRecording && activeRecordingTriggerMode != nil`): `startContextCapture()` и
@@ -536,7 +581,9 @@ private enum SessionIntent {
 
 7. `makeTranscriptionService()` — `TranscriptionService(apiKey: resolvedTranscriptionAPIKey,
    baseURL: resolvedTranscriptionBaseURL, transcriptionModel:, language:
-   resolvedTranscriptionLanguage, customVocabulary:)`;
+   resolvedTranscriptionLanguage, customVocabulary:, geminiTranscriptionMode:,
+   gigaAMComputeMode:)` (параметр `gigaAMComputeMode` `[new]`; при локальной
+   модели пустые `apiKey`/`baseURL` допустимы, спека 10 §8);
 8. **realtime → batch fallback**: `rawTranscript = try await Self.resolveRawTranscript(realtimeService: fileService: fileURL:)`:
    - если realtime-сервис был: `try Task.checkCancellation()`; через
      `withTaskCancellationHandler` вызвать `realtimeService.commitAndAwaitFinal()`;
@@ -624,7 +671,21 @@ private enum SessionIntent {
 
 ### 2.10 Обработка ошибок транскрипции
 
-`formattedTranscriptionError(_:)`:
+`formattedTranscriptionError(_:)` (`static`):
+
+0. **Локальные ошибки — до любых эвристик** `[new]`: `error as? TranscriptionError`
+   с `isLocalModelError == true` `[new]` (кейсы `.localModelNotInstalled`, `.localModelInvalid(_)`,
+   `.localInferenceFailed(_)` `[new]`) → вернуть `error.localizedDescription` как есть.
+   Иначе сообщение локальной модели могло бы быть подменено на
+   `"No internet — check connection"` (шаг 2). Тексты локальных ошибок (спека 10
+   §3.9) не содержат слов `"offline"` и `"network"`. **Таймаут локальной
+   модели** приходит сюда же: транспорт бросает
+   `TranscriptionError.localInferenceFailed("Transcription timed out — try again.")`
+   (`TranscriptionService.timeoutError(forModel:timeoutSeconds:)` `[new]`, спека 10
+   §3.3.1), а не `.transcriptionTimedOut`. Шаг 0 выполняется до шагов 1–2 и
+   **не обращается к `NetworkMonitor.isOnline`**: при таймауте локальной модели
+   без сети (`isOnline == false`) пользователь видит текст локальной ошибки,
+   а не `"No internet — check connection"` (ADR-0012, «Последствия»).
 
 1. `Self.urlErrorCode(in: error)` — поиск `URLError.Code` по цепочке
    `NSError.userInfo[NSUnderlyingErrorKey]` **до глубины 8** (принимается и
@@ -758,7 +819,7 @@ Post-processing: `PostProcessingError` (см. 01-contracts) — 429 конвер
         → .copyAgainTriggered → copyLastTranscriptToPasteboard()
 
 startRecording(triggerMode:)
-    → prepareRecordingStart (AXIsProcessTrusted → resolveSessionIntent → [command] ensureScreenCaptureAccess)
+    → prepareRecordingStart (AXIsProcessTrusted → resolveSessionIntent [command + onDevice/none → rejectCommandModeLLMBackendRequirement, запись не стартует [new]] → [command] ensureScreenCaptureAccess)
     → ensureMicrophoneAccess (AVCaptureDevice.authorizationStatus)
     → applyAudioInterruptionIfNeeded (SystemAudioStatus.setDefaultOutputMuted(true))
     → beginRecording:
@@ -852,8 +913,30 @@ stopAndTranscribe()
 
 Сигнатура: `processTranscript(_ rawTranscript: String, intent: SessionIntent,
 context: AppContext, postProcessingService: PostProcessingService, customVocabulary: String,
-customSystemPrompt: String, outputLanguage: String = "", preserveExactWording: Bool)
-async -> (finalTranscript: String, outcome: TranscriptProcessingOutcome, prompt: String)`.
+customSystemPrompt: String, outputLanguage: String = "", preserveExactWording: Bool,
+skipsLLMCleanup: Bool)
+async -> (finalTranscript: String, outcome: TranscriptProcessingOutcome, prompt: String)`;
+`skipsLLMCleanup = aiProvider.skipsLLMCleanup(geminiTranscriptionMode:onDeviceLLMBackend:)`
+(параметр `onDeviceLLMBackend` `[new]` — обязательный, без значения по умолчанию;
+все четыре вызова `Sources/AppState.swift:1383, 1613, 1640, 2722` передают
+`onDeviceLLMBackend: onDeviceLLMBackend`). При
+`!aiProvider.hasLLMBackend(onDeviceLLMBackend:)` `[new]` (только `.onDevice` + `.none`)
+действуют сетевые стопы из §4.14 (Edit Mode и перевод без запросов; Edit Mode
+отсекается ещё на старте записи, §2.6; проверка в шаге 2 — страховка).
+Все LLM-сервисы (`PostProcessingService`, `AppContextService`, `/models`) получают
+`resolvedLLMBaseURL` / `resolvedLLMAPIKey`, вычисленные через
+`aiProvider.effectiveLLMProvider(onDeviceLLMBackend:)` `[new]`: при `.onDevice` + `.none`
+(`effectiveLLMProvider == nil`) оба равны `""` — даже если в хранилище остались
+`groq_api_key` / `transcription_api_key` / `api_base_url` (§4.14, «LLM endpoint/ключ»).
+`[new]` То же правило для теста System Prompt во вкладке Processing
+(`Sources/Settings/ProcessingTab.swift:267-269`, `runTest()`): первой строкой
+`guard appState.hasLLMBackend else { return }` (кнопка «Test System Prompt» при
+`!appState.hasLLMBackend` отключена), а `PostProcessingService` собирается с
+`apiKey: appState.resolvedLLMAPIKey` и `baseURL: appState.resolvedLLMBaseURL` — не с сырым
+`appState.apiKey`. Для этого `AppState.resolvedLLMAPIKey` открывается на чтение
+(`var resolvedLLMAPIKey: String { get }` без `private` `[new]`, спека 01 §2.2).
+Иначе в гибридном режиме `.onDevice` + `.gemini` при пустом `api_base_url` тест
+отправил бы сохранённый Groq-ключ (`groq_api_key`) на сервер Google.
 
 1. Пустой trimmed raw → `("", .skippedEmptyRawTranscript, "")`.
 2. `intent = .command` → `postProcessingService.commandTransform(...)`; успех →
@@ -943,7 +1026,10 @@ async -> (finalTranscript: String, outcome: TranscriptProcessingOutcome, prompt:
 ### 4.6 Realtime-стриминг (выбор сервиса)
 
 `startRealtimeStreamingIfEnabled()` (вызывается в `beginRecording` до старта рекордера):
-guard `realtimeStreamingEnabled`; model = trimmed `realtimeStreamingModel`;
+guard `realtimeStreamingEnabled`; **guard `aiProvider != .onDevice &&
+!GigaAMModelCatalog.handlesModel(transcriptionModel)`** `[new]` — при локальной
+модели WebSocket не открывается вовсе (ни Gemini Live, ни OpenAI Realtime),
+аудио не покидает Mac; model = trimmed `realtimeStreamingModel`;
 - `GeminiLiveTranscription.handlesModel(model)` (префикс `gemini-` + суффикс `-transcribe-live`)
   → `GeminiLiveTranscriptionService.Configuration(baseURL: resolvedTranscriptionBaseURL,
   apiKey: resolvedTranscriptionAPIKey, model:, customVocabulary:, sampleRate:
@@ -1143,6 +1229,82 @@ Paste Again внутри окна восстановления совпадал�
   `AppState.handleUpdateOverlayPressed()` → dismiss, `selectedSettingsTab = .general`,
   post `.showSettings`, затем `UpdateManager.showUpdateAlert()`.
 
+### 4.14 Локальный провайдер `onDevice` (GigaAM-v4, ADR-0012) `[new]`
+
+Режим `aiProvider == .onDevice` `[new]` распознаёт речь на Mac через CoreML
+(транспорт — спека 10 §8, хранилище весов — спека 22 §4a). Ключи UserDefaults:
+`on_device_llm_backend` `[new]` (`OnDeviceLLMBackend` `[new]`, дефолт `none`) и
+`gigaam_compute_mode` `[new]` (`GigaAMComputeMode` `[new]`, дефолт `cpuExact`).
+
+**Маршрутизация.** `setAIProvider(.onDevice)` ставит
+`transcriptionModel = AIProvider.onDeviceBatchModel` (`"gigaam-v4-e2e-rnnt"`) `[new]`
+через `adjustedBatchModel`, `realtimeStreamingModel = ""` через
+`adjustedLiveModel`; LLM-модели согласуются с `onDeviceLLMBackend.llmProvider`
+`[new]` (`none` → модели не трогаются). Локальный транспорт включается
+по модели (`GigaAMModelCatalog.handlesModel(transcriptionModel)` `[new]`) в любом
+режиме провайдера.
+
+**Жизненный цикл моделей** (`actor GigaAMModelRuntime` `[new]`, `static let shared`):
+
+- прогрев — в `beginRecording(triggerMode:startRequestedAt:)` сразу после
+  `startRealtimeStreamingIfEnabled()` (§2.7, п. 6): фоновый
+  `prewarmIfNeeded(computeMode:)` `[new]`, если модель установлена
+  (`gigaAMModelManager.state == .ready`);
+- авто-выгрузка — через `GigaAMModelCatalog.idleUnloadSeconds = 300` c `[new]`
+  после последнего прогрева или инференса; таймер отменяется в НАЧАЛЕ
+  `transcribe` / `prewarmIfNeeded` (до долгого прогона) и перепланируется после
+  завершения, устаревший таймер (другое поколение) модели не выгружает
+  (спека 10 §8.7) `[new]`;
+- немедленная выгрузка `unload()` `[new]` — при `setAIProvider(_:)` с `.onDevice`
+  на другой провайдер, при смене `gigaAMComputeMode` и в
+  `GigaAMModelManager.deleteModel()` `[new]`.
+
+**Поведение по бэкенду** (`hasLLM = aiProvider.hasLLMBackend(onDeviceLLMBackend:)` `[new]`):
+
+| Аспект | `onDeviceLLMBackend == .none` (100% локально) | `.gemini` / `.openAICompatible` (гибрид) |
+|---|---|---|
+| Аудио | только GigaAM-v4 локально | только GigaAM-v4 локально (аудио не покидает Mac) |
+| API-ключ | не требуется (Setup и Provider-вкладка его не показывают) | ключ выбранного бэкенда |
+| `skipsLLMCleanup` | `true` → outcome `.builtInProviderCleanup` (при `preserveExactWording == false`) или `.preservedExactWording` | `false` → обычный cleanup (спека 11) |
+| Context (`startContextCapture()`) | `sessionNeedsLLMContext(..., hasLLMBackend: false)` → `false`: скриншот и LLM-инференс не запускаются, берётся только `collectSelectionSnapshot()` | как сейчас, через `AppContextService` бэкенда |
+| `refreshAvailableModels()` | без сети: `availableLLMModels = []`, запрос `/models` не делается | `GET {resolvedLLMBaseURL}/models` |
+| Edit Mode (`SessionIntent.command`) | **старт:** `resolveSessionIntent` → `rejectCommandModeLLMBackendRequirement(triggerMode:)` `[new]` (§2.6) — мгновенный отказ ДО начала записи: запись не запускается, `errorMessage`/`statusText`/тост = `"Edit Mode needs an LLM backend — select one in Settings → AI Provider."`, без сети и без вставки. **Страховка** (бэкенд снят во время записи, повтор из истории): `processTranscript` сразу возвращает `("", .commandModeFailedFallback(invocation:), "")` без `commandTransform` и сети; вставка отменяется (ADR-0009); в ветке `.commandModeFailedFallback` (`Sources/AppState.swift:1719-1726`) при `!aiProvider.hasLLMBackend(onDeviceLLMBackend:)` `errorMessage` и тост = `"Edit Mode needs an LLM backend — select one in Settings → AI Provider."` вместо общего `"Edit mode failed — paste cancelled. The dictated text is kept in History."` (спека 11 §11). При повторе из истории (`finishRetry`) ветка вставки не выполняется: в записи истории фиксируется `postProcessingStatus = "Edit mode failed — paste cancelled (<automatic\|manual>)"` (`debugStatus = "Retried"`), `errorMessage` не перезаписывается, буфер обмена и `lastTranscript` не трогаются (пустой результат) | `commandTransform` через бэкенд |
+| Output Language | перевод не запрашивается: `(trimmedRaw, .preservedExactWordingTranslationFailedFallback, "")` | `translateVerbatim` / cleanup с `applyOutputLanguage` |
+| Realtime WebSocket | не открывается (§4.6) | не открывается (§4.6) |
+| LLM endpoint/ключ | `resolvedLLMBaseURL == ""` и `resolvedLLMAPIKey == ""` `[new]`: `aiProvider.effectiveLLMProvider(onDeviceLLMBackend: .none) == nil` → `AIProvider.resolveLLMBaseURL(provider: nil, …)` / `AIProvider.resolveLLMAPIKey(provider: nil, …)` возвращают `""` даже при сохранённых `groq_api_key` / `transcription_api_key` / `api_base_url`; фолбэка на `.openAICompatible` нет | `AIProvider.resolveLLMBaseURL(provider:apiBaseURL:)` / `AIProvider.resolveLLMAPIKey(provider:apiBaseURL:apiKey:transcriptionAPIKey:)` `[new]` с `provider = aiProvider.effectiveLLMProvider(onDeviceLLMBackend:)` `[new]` (`.gemini` → шим Google с тем же ключом, `.openAICompatible` → `api_base_url`) |
+| Settings → Processing → Context `Test` | кнопка `Test` в `ContextPromptCard` отключена с пояснением (спека 30 §6.5) `[new]`; `runTest()` дополнительно делает `guard appState.hasLLMBackend else { return }` до `makeAppContextService()` / `collectContext()` — ни скриншота, ни запроса | как сейчас |
+
+Сетевые стопы `.none` реализуются проверкой `hasLLM` до создания любого
+запроса: `resolveSessionIntent` (отказ Edit Mode на старте, §2.6 `[new]`),
+`sessionNeedsLLMContext(intent:preserveExactWording:skipsLLMCleanup:outputLanguage:hasLLMBackend:)`
+(параметр `hasLLMBackend` `[new]`, `false` → функция возвращает `false`),
+ветка `.command` и ветка перевода в `processTranscript`, guard в
+`refreshAvailableModels()`, guard `appState.hasLLMBackend` `[new]` в `runTest()`
+карточки Context во вкладке Processing. Второй рубеж — пустые
+`resolvedLLMBaseURL` / `resolvedLLMAPIKey` `[new]`: даже пропущенная проверка
+не может унести сохранённый ключ на Groq или custom `api_base_url`
+(`AppContextService` при пустом `apiKey` LLM-инференс не запускает, §4.5;
+пустой base URL не даёт валидного URL запроса). Отмена (`Esc` → `cancelTranscription()`) отменяет
+`transcriptionTask`; жадный декодер вызывает `try Task.checkCancellation()` на
+каждом фрейме энкодера и между кусками (спека 10 §8.5), поэтому CPU освобождается
+без дожидания конца инференса.
+
+**Поддержка ОС** `[new]`. Веса ревизии `4501b92b…` — CoreML8
+(`specificationVersion = 9`) и требуют macOS 15.0+, тогда как приложение
+собирается и запускается с macOS 13.0 (`LSMinimumSystemVersion = 13.0`, спека 33).
+На macOS < 15 (`GigaAMModelCatalog.isRuntimeSupported == false` `[new]`) плитка
+`On-Device (GigaAM-v4)` неактивна в Setup и Settings (спека 30), скачивание весов
+отказывает до сети (спека 22 §4a), а рантайм — до загрузки моделей
+(спека 10 §8.7) с текстом `"On-device GigaAM-v4 requires macOS 15 or newer."`.
+Ранее сохранённый `ai_provider = "onDevice"` на такой системе не
+переписывается молча: диктовка завершается этой ошибкой (§2.10, локальные
+ошибки показываются как есть), а пользователь выбирает облачный провайдер.
+
+**Приватность.** В режиме `.none` аудио, транскрипт, выделение и скриншоты
+не покидают Mac. Логи локального транспорта (`os_log`, категория
+`"LocalTranscription"` `[new]`) содержат только статичные сообщения, размеры и
+длительности — без текста, путей пользователя и содержимого токенов.
+
 ---
 
 ## 5. Чек-лист «что должно получиться в коде по этой спеке»
@@ -1184,3 +1346,41 @@ Paste Again внутри окна восстановления совпадал�
 13. Звуки: Tink/Pop/Basso с учетом `alertSoundsEnabled` и `soundVolume`.
 14. Меню-бар иконка: `record.circle` / `ellipsis.circle` / `waveform` (+checkmark
     VocabularyNotificationManager, dev-stamp `StampedMenuBarIcon`).
+15. Локальный провайдер `onDevice` `[new]` (§4.14, ADR-0012): ключи
+    `on_device_llm_backend` / `gigaam_compute_mode` `[new]`; прогрев на старте
+    записи, выгрузка после 300 c простоя; при `.none` — ни одного сетевого
+    запроса (контекст, `/models`, Edit Mode, перевод, realtime); Edit Mode отказывает
+    на старте до записи (§2.6); локальные ошибки и локальный таймаут не
+    подменяются на `"No internet — check connection"` (§2.10).
+16. `[new]` При `.onDevice` + `.none` `resolvedLLMBaseURL == ""` и
+    `resolvedLLMAPIKey == ""` через `AIProvider.effectiveLLMProvider(onDeviceLLMBackend:)`
+    (без фолбэка на `.openAICompatible`); Context → `Test` недоступен и защищён
+    guard `hasLLMBackend`; на macOS < 15 локальный режим недоступен до любого
+    скачивания/загрузки моделей.
+
+---
+
+## Новые сущности / New Entities
+
+| Сущность | Раздел |
+|---|---|
+| `AIProvider.onDevice`, `AIProvider.onDeviceBatchModel` `[new]` | §1.8, §2.2, §4.14 |
+| `AIProvider.hasLLMBackend(onDeviceLLMBackend:)`, обязательный параметр `onDeviceLLMBackend` (без дефолта) у `skipsLLMCleanup` `[new]` | §1.8, §4.3, §4.14 |
+| `AIProvider.effectiveLLMProvider(onDeviceLLMBackend:) -> AIProvider?`, `AIProvider.resolveLLMBaseURL(provider: AIProvider?, …)` / `AIProvider.resolveLLMAPIKey(provider: AIProvider?, …)` (`nil` → `""`) `[new]` | §4.3, §4.14 |
+| `AppState.hasLLMBackend`, guard `hasLLMBackend` в Context `Test` (`ProcessingTab`) `[new]` | §4.14 |
+| тест System Prompt (`ProcessingTab.runTest()`): guard `appState.hasLLMBackend` + `appState.resolvedLLMAPIKey` вместо `appState.apiKey`; `AppState.resolvedLLMAPIKey` без `private` `[new]` | §4.14 |
+| `GigaAMModelCatalog.isRuntimeSupported` (macOS 15.0+ для CoreML8-весов) `[new]` | §4.14 |
+| `enum OnDeviceLLMBackend` + `llmProvider`, ключ `on_device_llm_backend` `[new]` | §1.8, §2.2, §2.3, §4.14 |
+| `enum GigaAMComputeMode`, ключ `gigaam_compute_mode` `[new]` | §2.2, §2.3, §4.14 |
+| `Sources/GigaAMModelCatalog.swift`, `GigaAMModelCatalog`, `GigaAMArtifactFile` `[new]` (+ константы `idleUnloadSeconds`, `minimumTimeoutSeconds`, `totalByteCount`, `maxWindowSamples`) | §1.4, §2.1 |
+| `Sources/GigaAMMelExtractor.swift`, `GigaAMMelExtractor`, `GigaAMMelFeatures` `[new]` | §1.4 |
+| `Sources/GigaAMTokenizer.swift`, `GigaAMTokenizer` `[new]` | §1.4 |
+| `Sources/GigaAMTranscriber.swift`, `GigaAMCoreMLBackend`, `LiveGigaAMCoreMLBackend`, `GigaAMTranscriber`, `GigaAMModelRuntime` (`shared`, `prewarmIfNeeded(computeMode:)`, `unload()`) `[new]` | §1.4, §2.7, §4.14 |
+| `Sources/GigaAMModelManager.swift`, `GigaAMModelManager` (`deleteModel()`), `GigaAMModelState` `[new]` | §1.4, §2.3, §4.14 |
+| `TranscriptionError.localModelNotInstalled` / `.localModelInvalid(String)` / `.localInferenceFailed(String)`, `TranscriptionError.isLocalModelError` `[new]` | §2.10 |
+| `TranscriptionService.timeoutError(forModel:timeoutSeconds:)` `[new]` | §2.10 |
+| `AppState.rejectCommandModeLLMBackendRequirement(triggerMode:)` (private) `[new]` | §2.6, §2.7, §4.14 |
+| параметр `gigaAMComputeMode` у `TranscriptionService.init` `[new]` | §2.8 |
+| `AppState.onDeviceLLMBackend`, `AppState.gigaAMComputeMode`, `AppState.gigaAMModelManager` `[new]` | §2.3 |
+| параметр `hasLLMBackend` у `AppState.sessionNeedsLLMContext` `[new]` | §4.14 |
+| os_log-категория `"LocalTranscription"` `[new]` | §4.14 |
