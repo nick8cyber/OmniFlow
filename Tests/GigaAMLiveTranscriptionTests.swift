@@ -15,6 +15,8 @@ enum GigaAMLiveTranscriptionTests {
         testRuntimeTranscribeSamplesMissingModel()
         testSilentRolloverDropsEntireSettledWindowWithoutDuplication()
         testActiveRolloverWithEmptyPrefixClearsStaleInterim()
+        testStartupTransientClickAndRoomNoiseDoNotTriggerPrematureInference()
+        testElevatedRoomNoiseSettlesAfterSpeechPause()
     }
 
     // MARK: - 1. Backend contracts & defaults
@@ -31,6 +33,24 @@ enum GigaAMLiveTranscriptionTests {
                     "GigaAM live preview expects 16 kHz PCM16")
         expectEqual(gigaService.providesFinalTranscript, false,
                     "GigaAM live preview never provides the authoritative final transcript")
+
+        let defaultTiming = GigaAMLiveTranscriptionService.TimingConfiguration.default
+        expectEqual(defaultTiming.minInitialSamples, 8_000,
+                    "TimingConfiguration.default.minInitialSamples must be 8_000 (0.50 s)")
+        expectApproximatelyEqual(Double(defaultTiming.silenceRMSThreshold), 0.008, accuracy: 1e-6,
+                                 "TimingConfiguration.default.silenceRMSThreshold must be 0.008 (-42 dBFS)")
+        expectEqual(defaultTiming.minSpeechOnsetFrames, 8,
+                    "TimingConfiguration.default.minSpeechOnsetFrames must be 8 (160 ms)")
+        expectEqual(
+            GigaAMLiveTranscriptionService.TimingConfiguration(minInitialSamples: 320).minSpeechOnsetFrames,
+            1,
+            "minSpeechOnsetFrames scales down to 1 for synthetic 320-sample windows"
+        )
+        expectEqual(
+            GigaAMLiveTranscriptionService.TimingConfiguration(minInitialSamples: 1_600).minSpeechOnsetFrames,
+            2,
+            "minSpeechOnsetFrames scales down to 2 for synthetic 1_600-sample windows"
+        )
 
         let geminiService = GeminiLiveTranscriptionService(
             config: .init(
@@ -788,6 +808,141 @@ enum GigaAMLiveTranscriptionTests {
         expect(waitUntil(timeout: 2.0) {
             emitted.withLock { $0.last == "tail speech continued" }
         }, "subsequent interim must not be prefixed by a duplicated stale segment")
+    }
+
+    // MARK: - 11. Startup transient click & room noise suppression (OMF-4)
+
+    private static func testStartupTransientClickAndRoomNoiseDoNotTriggerPrematureInference() {
+        let callCounts = LockedBox<[Int]>([])
+        let emitted = LockedBox<[String]>([])
+
+        let timing = GigaAMLiveTranscriptionService.TimingConfiguration(
+            pollInterval: 0.005,
+            minCooldownSeconds: 0.005,
+            maxCooldownSeconds: 0.02
+        )
+
+        let service = GigaAMLiveTranscriptionService(
+            computeMode: .cpuExact,
+            timing: timing,
+            sampleTranscriber: { samples, _ in
+                callCounts.withLock { $0.append(samples.count) }
+                return "real speech"
+            }
+        )
+        service.onPartialUpdate = { text in
+            emitted.withLock { $0.append(text) }
+        }
+
+        do {
+            try service.start()
+        } catch {
+            expect(false, "start() should not throw: \(error)")
+        }
+        defer { service.cancel() }
+
+        let roomNoiseAmplitude: Int16 = 130 // ~0.004 RMS
+        let loudAmplitude: Int16 = 8_000    // ~0.244 RMS
+
+        // 0.5 s (8_000 samples) room noise.
+        service.appendPCM16(makePCM16Data(repeating: roomNoiseAmplitude, count: 8_000))
+        pumpMainRunLoop(for: 0.03)
+
+        // Startup click / Tink (60 ms = 3 frames = 960 samples) + 0.3 s (4_800 samples) room noise.
+        var clickThenNoise = [Int16](repeating: loudAmplitude, count: 960)
+        clickThenNoise.append(contentsOf: repeatElement(roomNoiseAmplitude, count: 4_800))
+        service.appendPCM16(makePCM16Data(clickThenNoise))
+        pumpMainRunLoop(for: 0.03)
+
+        // Remaining 1.3 s (20_800 samples) room noise so total separation is 1.6 s (25_600 samples > 1.5 s lookback).
+        service.appendPCM16(makePCM16Data(repeating: roomNoiseAmplitude, count: 20_800))
+        pumpMainRunLoop(for: 0.03)
+
+        // Single short knock (100 ms = 5 frames = 1_600 samples) + 0.3 s (4_800 samples) room noise.
+        var knockThenNoise = [Int16](repeating: loudAmplitude, count: 1_600)
+        knockThenNoise.append(contentsOf: repeatElement(roomNoiseAmplitude, count: 4_800))
+        service.appendPCM16(makePCM16Data(knockThenNoise))
+        pumpMainRunLoop(for: 0.05)
+
+        expectEqual(callCounts.withLock { $0.count }, 0,
+                    "startup click/Tink, single knock, and room noise must trigger 0 sampleTranscriber calls")
+        expectEqual(emitted.withLock { $0 }, [],
+                    "no phantom preview may be emitted before real speech")
+
+        // Real speech: 16 frames (320 ms = 5_120 samples >= minStepSamples 4_800).
+        let speechSamples = 5_120
+        service.appendPCM16(makePCM16Data(repeating: loudAmplitude, count: speechSamples))
+        expect(waitUntil(timeout: 2.0) {
+            callCounts.withLock { $0.count >= 1 } && emitted.withLock { $0.last == "real speech" }
+        }, "real speech after startup transients should trigger inference and publish preview")
+
+        let expectedBufferedSamples = 8_000 + 960 + 4_800 + 20_800 + 1_600 + 4_800 + speechSamples
+        expectEqual(callCounts.withLock { $0[0] }, expectedBufferedSamples,
+                    "samples accumulated before speech onset must be retained without clipping initial consonants")
+        expectEqual(emitted.withLock { $0 }, ["real speech"],
+                    "preview must publish clean speech without any phantom prefix")
+    }
+
+    // MARK: - 12. Elevated room noise settles after speech pause (OMF-4)
+
+    private static func testElevatedRoomNoiseSettlesAfterSpeechPause() {
+        let callCounts = LockedBox<[Int]>([])
+        let emitted = LockedBox<[String]>([])
+
+        let timing = GigaAMLiveTranscriptionService.TimingConfiguration(
+            pollInterval: 0.005,
+            minCooldownSeconds: 0.005,
+            maxCooldownSeconds: 0.02
+        )
+
+        let service = GigaAMLiveTranscriptionService(
+            computeMode: .cpuExact,
+            timing: timing,
+            sampleTranscriber: { samples, _ in
+                callCounts.withLock { $0.append(samples.count) }
+                return "spoken phrase"
+            }
+        )
+        service.onPartialUpdate = { text in
+            emitted.withLock { $0.append(text) }
+        }
+
+        do {
+            try service.start()
+        } catch {
+            expect(false, "start() should not throw: \(error)")
+        }
+        defer { service.cancel() }
+
+        let elevatedNoiseAmplitude: Int16 = 393 // ~0.012 RMS (> 0.002 and > 0.008)
+        let speechAmplitude: Int16 = 8_000      // ~0.244 RMS
+
+        // 0.5 s (8_000 samples) stationary elevated room noise must not trigger inference.
+        service.appendPCM16(makePCM16Data(repeating: elevatedNoiseAmplitude, count: 8_000))
+        pumpMainRunLoop(for: 0.05)
+        expectEqual(callCounts.withLock { $0.count }, 0,
+                    "stationary ~0.012 RMS room noise must trigger 0 sampleTranscriber calls via adaptive floor")
+
+        // Real speech (0.5 s = 8_000 samples >= minStepSamples 4_800) decodes normally.
+        service.appendPCM16(makePCM16Data(repeating: speechAmplitude, count: 8_000))
+        expect(waitUntil(timeout: 2.0) {
+            callCounts.withLock { $0.count == 1 } && emitted.withLock { $0.last == "spoken phrase" }
+        }, "real speech above elevated room noise must trigger inference")
+        pumpMainRunLoop(for: 0.03)
+
+        // 6 pause steps of 4_800 samples each with the same ~0.012 RMS room noise:
+        // step 1 executes exactly 1 settling run; steps 2..6 trigger 0 additional calls.
+        service.appendPCM16(makePCM16Data(repeating: elevatedNoiseAmplitude, count: 4_800))
+        expect(waitUntil(timeout: 2.0) { callCounts.withLock { $0.count == 2 } },
+               "first pause step after speech must trigger exactly one settling run")
+        pumpMainRunLoop(for: 0.03)
+
+        for _ in 0..<5 {
+            service.appendPCM16(makePCM16Data(repeating: elevatedNoiseAmplitude, count: 4_800))
+            pumpMainRunLoop(for: 0.03)
+        }
+        expectEqual(callCounts.withLock { $0.count }, 2,
+                    "subsequent 5 elevated-noise pause steps after settling must trigger 0 extra sampleTranscriber calls")
     }
 
     // MARK: - Helpers

@@ -20,23 +20,32 @@ final class GigaAMLiveTranscriptionService: RealtimeTranscriptBackend, @unchecke
         let minCooldownSeconds: TimeInterval
         let maxCooldownSeconds: TimeInterval
         let silenceRMSThreshold: Float
+        let minSpeechOnsetFrames: Int
 
         static let `default` = TimingConfiguration()
 
         init(pollInterval: TimeInterval = 0.08,
-             minInitialSamples: Int = 6_400,
+             minInitialSamples: Int = 8_000,
              minStepSamples: Int = 4_800,
              minCooldownSeconds: TimeInterval = 0.35,
              maxCooldownSeconds: TimeInterval = 1.20,
-             silenceRMSThreshold: Float = 0.002) {
+             silenceRMSThreshold: Float = 0.008,
+             minSpeechOnsetFrames: Int? = nil) {
             self.pollInterval = pollInterval
             self.minInitialSamples = minInitialSamples
             self.minStepSamples = minStepSamples
             self.minCooldownSeconds = minCooldownSeconds
             self.maxCooldownSeconds = maxCooldownSeconds
             self.silenceRMSThreshold = silenceRMSThreshold
+            let scaledDefault = max(1, min(8, (minInitialSamples / 320) / 2))
+            self.minSpeechOnsetFrames = max(1, minSpeechOnsetFrames ?? scaledDefault)
         }
     }
+
+    private static let speechFrameSamples = 320
+    private static let onsetLookbackFrames = 75
+    private static let maxEstimatedNoiseFloorRMS: Float = 0.020
+    private static let noiseFloorMultiplier: Float = 3.0
 
     var preferredInputSampleRate: Int { GigaAMModelCatalog.sampleRate }
     var providesFinalTranscript: Bool { false }
@@ -162,9 +171,11 @@ final class GigaAMLiveTranscriptionService: RealtimeTranscriptBackend, @unchecke
             }
 
             let tailCount = min(max(0, newSamplesCount), state.samples.count)
-            let tailSlice = state.samples.suffix(tailCount)
-            let tailRMS = Self.rms(of: tailSlice)
-            let hasSpeechInTail = tailRMS >= timing.silenceRMSThreshold
+            let hasSpeechInTail = hasSpeechActivity(
+                in: state.samples,
+                tailCount: tailCount,
+                hasSeenSpeech: hasSeenSpeech
+            )
 
             if !hasSpeechInTail {
                 if !hasSeenSpeech || settledAfterSpeech {
@@ -304,6 +315,51 @@ final class GigaAMLiveTranscriptionService: RealtimeTranscriptBackend, @unchecke
         let nanos = UInt64((seconds * 1_000_000_000).rounded())
         guard nanos > 0 else { return }
         try? await Task.sleep(nanoseconds: nanos)
+    }
+
+    private func hasSpeechActivity(in samples: [Float],
+                                   tailCount: Int,
+                                   hasSeenSpeech: Bool) -> Bool {
+        let allFrames = Self.frameRMSValues(of: samples[...])
+        guard !allFrames.isEmpty else { return false }
+
+        let recentFrames = Array(allFrames.suffix(Self.onsetLookbackFrames))
+        let sortedAll = allFrames.sorted()
+        let sortedRecent = recentFrames.sorted()
+        let p15All = sortedAll[max(0, min(sortedAll.count - 1, Int(Double(sortedAll.count) * 0.15)))]
+        let p15Recent = sortedRecent[max(0, min(sortedRecent.count - 1, Int(Double(sortedRecent.count) * 0.15)))]
+        let estimatedFloor = min(min(p15All, p15Recent), Self.maxEstimatedNoiseFloorRMS)
+        let effectiveThreshold = max(timing.silenceRMSThreshold, estimatedFloor * Self.noiseFloorMultiplier)
+
+        let clampedTailCount = min(max(0, tailCount), samples.count)
+        let tailSlice = samples.suffix(clampedTailCount)
+        let tailFrames = Self.frameRMSValues(of: tailSlice)
+        let activeTailFrames = tailFrames.reduce(0) { $0 + ($1 >= effectiveThreshold ? 1 : 0) }
+
+        if !hasSeenSpeech {
+            let activeRecentFrames = recentFrames.reduce(0) { $0 + ($1 >= effectiveThreshold ? 1 : 0) }
+            return activeTailFrames >= 1 && activeRecentFrames >= timing.minSpeechOnsetFrames
+        }
+
+        let minTailFrames = (tailFrames.count >= 2 && timing.minSpeechOnsetFrames >= 2) ? 2 : 1
+        return activeTailFrames >= minTailFrames
+    }
+
+    private static func frameRMSValues(of samples: ArraySlice<Float>) -> [Float] {
+        guard !samples.isEmpty else { return [] }
+        if samples.count < speechFrameSamples {
+            return [Self.rms(of: samples)]
+        }
+        let frameCount = samples.count / speechFrameSamples
+        var values: [Float] = []
+        values.reserveCapacity(frameCount)
+        var offset = samples.startIndex
+        for _ in 0..<frameCount {
+            let nextOffset = offset + speechFrameSamples
+            values.append(Self.rms(of: samples[offset..<nextOffset]))
+            offset = nextOffset
+        }
+        return values
     }
 
     private static func rms(of samples: ArraySlice<Float>) -> Float {
