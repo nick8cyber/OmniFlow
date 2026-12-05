@@ -12,7 +12,7 @@
     <AssemblyName>OmniFlow</AssemblyName>
     <RootNamespace>OmniFlow</RootNamespace>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
-    <Version>0.6.0</Version>
+    <Version>0.7.0</Version>
     <Product>OmniFlow</Product>
     <Description>Windows dictation app: Gemini voice input with Groq fallback.</Description>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
