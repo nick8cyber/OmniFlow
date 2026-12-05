@@ -9,15 +9,24 @@ that architecture unless the user explicitly approves a migration.
 - `Sources/App.swift` and `Sources/AppDelegate.swift`: app lifecycle.
 - `Sources/AppState.swift`: central pipeline orchestration and shared state.
 - `Sources/AudioRecorder.swift`: microphone capture and audio conversion.
-- `Sources/TranscriptionService.swift` and
-  `Sources/RealtimeTranscriptionService.swift`: transcription providers.
+- `Sources/TranscriptionService.swift`, `Sources/GeminiTranscription.swift`,
+  `Sources/GeminiLiveTranscriptionService.swift`,
+  `Sources/RealtimeTranscriptionService.swift`, and
+  `Sources/RealtimeTranscriptBackend.swift`: cloud batch and live transcription
+  providers.
+- `Sources/GigaAMModelCatalog.swift`, `Sources/GigaAMModelManager.swift`,
+  `Sources/GigaAMMelExtractor.swift`, `Sources/GigaAMTokenizer.swift`,
+  `Sources/GigaAMTranscriber.swift`, and
+  `Sources/GigaAMLiveTranscriptionService.swift`: on-device `GigaAM-v4` CoreML
+  model installation, inference, and 16 kHz live overlay preview.
 - `Sources/PostProcessingService.swift`: transcript cleanup and edit mode.
 - `Sources/AppContextService.swift`: foreground-app metadata and screenshots.
 - `Sources/ShortcutCore/`: shortcut models, matching, and session behavior.
 - `Sources/PipelineHistoryStore.swift`: local pipeline history.
 - `Sources/UpdateManager.swift`: update and release behavior.
-- `Sources/SettingsView.swift`, `Sources/SetupView.swift`, and other SwiftUI
-  files: user interface.
+- `Sources/Settings/`, `Sources/SetupView.swift`,
+  `Sources/RecordingOverlay.swift`, and other SwiftUI/AppKit files: user
+  interface.
 - `Tests/`: dependency-free executable tests.
 - `.github/workflows/check.yml`: pull-request verification.
 - `.github/workflows/release.yml`: semver-tagged production release.

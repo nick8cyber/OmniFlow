@@ -34,13 +34,14 @@ OmniFlow is a free dictation app inspired by [Wispr Flow](https://wisprflow.ai/)
 ## Quick Start
 
 1. Download the app from above or [click here](https://github.com/nick8cyber/OmniFlow/releases/latest/download/OmniFlow.dmg)
-2. Get a free Gemini API key from [aistudio.google.com](https://aistudio.google.com/apikey) — or a Groq key from [groq.com](https://groq.com/)
+2. Either get a free Gemini API key from [aistudio.google.com](https://aistudio.google.com/apikey) (or a Groq key from [groq.com](https://groq.com/)), **or** choose **On-Device (GigaAM-v4)** in Settings → AI Provider and download the built-in `GigaAM-v4` model (~483 MB, macOS 15+) for fully offline dictation with no API key required
 3. Hold `Fn` to talk, or tap `Command-Fn` to start and stop dictation, and have whatever you say pasted into the current text field
 
 ## Features
 
 - **Custom shortcuts:** Customize both hold-to-talk and toggle dictation shortcuts. If your toggle shortcut extends your hold shortcut, you can start in hold mode and press the extra modifier keys to latch into tap mode without stopping the recording.
-- **Explicit provider choice:** pick **Google Gemini** or a **Groq / OpenAI-compatible** endpoint in Settings — the fields, key validation and Processing options adapt. With Gemini there is no separate cleanup step: the provider returns polished text directly.
+- **Explicit provider choice:** pick **On-Device (GigaAM-v4)**, **Google Gemini**, or a **Groq / OpenAI-compatible** endpoint in Settings — the fields, key validation and Processing options adapt. With Gemini (Smart mode) or On-Device (`None (100% on-device)`), there is no separate cleanup step.
+- **On-device CoreML dictation (GigaAM-v4):** offline Russian & English dictation on macOS 15+ with built-in punctuation and capitalization, a live 16 kHz streaming preview in the overlay card while you speak (`Live preview while recording`), selectable `CPU (exact)` or `Neural Engine (faster)` performance profiles, and an optional `LLM Backend` for cleanup, translation, and Edit Mode.
 - **Context-aware cleanup:** OmniFlow can read nearby app context so names, terms, and phrases are spelled correctly when you dictate into email, terminals, docs, and other apps.
 - **Custom vocabulary:** Add names, jargon, and project-specific words that OmniFlow should preserve during cleanup.
 - **OpenAI-compatible providers:** Use Groq by default, or configure a custom model and API URL in settings.
@@ -55,11 +56,11 @@ Edit Mode lets you highlight existing text and transform it with a spoken instru
 
 ## Design Decisions
 
-Significant architecture and product decisions are recorded as short ADRs in [docs/adr/](docs/adr/) — from the cleanroom rewrite and the Gemini Live adaptive finish to the provider fork (no LLM cleanup for Gemini) and the 0.5.0 settings redesign. The decision tree in [docs/adr/decision-tree.md](docs/adr/decision-tree.md) maps every runtime branch to its ADR. Detailed behavior lives in the numbered specs under [docs/spec/](docs/spec/).
+Significant architecture and product decisions are recorded as short ADRs in [docs/adr/](docs/adr/) — from the cleanroom rewrite, the Gemini Live adaptive finish, the provider fork (no LLM cleanup for Gemini), and the 0.5.0 settings redesign to on-device `GigaAM-v4` CoreML dictation ([ADR-0012](docs/adr/0012-on-device-gigaam-v4-coreml.md)) and local live overlay preview ([ADR-0013](docs/adr/0013-on-device-gigaam-live-preview.md)). The decision tree in [docs/adr/decision-tree.md](docs/adr/decision-tree.md) maps every runtime branch to its ADR. Detailed behavior lives in the numbered specs under [docs/spec/](docs/spec/).
 
 ## Privacy
 
-There is no OmniFlow server, so OmniFlow does not store or retain your data. The only information that leaves your computer are API calls to your configured transcription and LLM provider.
+There is no OmniFlow server, so OmniFlow does not store or retain your data. In **On-Device (GigaAM-v4)** mode with **LLM Backend** set to `None (100% on-device)`, neither audio nor text ever leaves your Mac — zero network traffic occurs after the one-time model download. When using a cloud provider or an optional cloud LLM backend, the only information that leaves your computer is API calls to your configured provider.
 
 ## Custom Cleanup
 
@@ -140,7 +141,20 @@ the Gemini batch path (the live path does send a language hint).
 
 ## Using a Local Model
 
-OmniFlow can use OpenAI-compatible local or self-hosted providers instead of Groq. In settings, configure the API base URL and model IDs for your local LLM provider, such as Ollama, LM Studio, or another OpenAI-compatible server. If your transcription backend uses a different endpoint from your LLM backend, set the transcription API URL separately.
+### Built-in On-Device Dictation (`GigaAM-v4` CoreML, macOS 15+)
+
+OmniFlow includes native CoreML support for `GigaAM-v4` E2E RNN-T (with built-in punctuation and capitalization) on **macOS 15+** — no external server or API key required (the app itself keeps macOS 13+ support for cloud providers).
+
+1. Open **Settings → AI Provider** and select **On-Device (GigaAM-v4)**.
+2. In the **On-Device Model** card (`GigaAM-v4 (~483 MB)`), click **Download**. OmniFlow downloads 11 pinned artifacts (~483 MB), verifies each file's size and SHA-256 checksum, and compiles the CoreML models locally into `~/Library/Application Support/OmniFlow/Models/gigaam-v4-e2e-rnnt`.
+3. Adjust on-device options as needed:
+   - **Performance:** choose `CPU (exact)` for reference-accurate decoding or `Neural Engine (faster)` for lower latency.
+   - **Live preview while recording:** stream live 16 kHz interim transcripts into the overlay card while you speak.
+   - **LLM Backend:** keep `None (100% on-device)` for zero network traffic, or choose `Google Gemini` or `Groq / OpenAI-compatible` to send only the transcribed text to a cloud LLM for cleanup, Edit Mode, translation, and context.
+
+### Self-Hosted OpenAI-Compatible Servers (`Ollama`, `LM Studio`, etc.)
+
+OmniFlow can also use OpenAI-compatible local or self-hosted providers instead of Groq. In settings, configure the API base URL and model IDs for your local LLM provider, such as Ollama, LM Studio, or another OpenAI-compatible server. If your transcription backend uses a different endpoint from your LLM backend, set the transcription API URL separately.
 
 Local models are often slower than hosted providers, especially on cold start, long recordings, or busy hardware.
 
