@@ -1175,11 +1175,32 @@ pre-emphasis и без нормализации амплитуды.
   - `typealias SampleTranscriber = @Sendable ([Float], GigaAMComputeMode) async throws -> String` `[new]` (дефолт — `GigaAMModelRuntime.shared.transcribeSamples(_:computeMode:)` `[new]`);
   - `struct TimingConfiguration: Equatable, Sendable` `[new]`:
     - `pollInterval: TimeInterval = 0.08`
-    - `minInitialSamples: Int = 6_400` (0.40 с при 16 кГц)
+    - `minInitialSamples: Int = 8_000` (0.50 с при 16 кГц)
     - `minStepSamples: Int = 4_800` (0.30 с при 16 кГц)
     - `minCooldownSeconds: TimeInterval = 0.35`
     - `maxCooldownSeconds: TimeInterval = 1.20`
-    - `silenceRMSThreshold: Float = 0.002`
+    - `silenceRMSThreshold: Float = 0.008` (`-42 dBFS`)
+    - `let minSpeechOnsetFrames: Int` `[new]` — минимальное число активных 20-мс фреймов речи в окне анализа для первого запуска CoreML.
+    - Сигнатура `init` с обратной совместимостью:
+      ```swift
+      init(pollInterval: TimeInterval = 0.08,
+           minInitialSamples: Int = 8_000,
+           minStepSamples: Int = 4_800,
+           minCooldownSeconds: TimeInterval = 0.35,
+           maxCooldownSeconds: TimeInterval = 1.20,
+           silenceRMSThreshold: Float = 0.008,
+           minSpeechOnsetFrames: Int? = nil) {
+          self.pollInterval = pollInterval
+          self.minInitialSamples = minInitialSamples
+          self.minStepSamples = minStepSamples
+          self.minCooldownSeconds = minCooldownSeconds
+          self.maxCooldownSeconds = maxCooldownSeconds
+          self.silenceRMSThreshold = silenceRMSThreshold
+          let scaledDefault = max(1, min(8, (minInitialSamples / 320) / 2))
+          self.minSpeechOnsetFrames = max(1, minSpeechOnsetFrames ?? scaledDefault)
+      }
+      ```
+      На продакшн-дефолте (`minInitialSamples = 8_000`) → `minSpeechOnsetFrames = 8` (`160 мс` устойчивой речи); на синтетических тестах с `minInitialSamples = 320` / `1_600` (без явного `minSpeechOnsetFrames`) автоматически получается `1` / `2`.
 
 **Приём аудио (`appendPCM16(_ data: Data)`):**
 - Под `NSLock` проверяет, что `start()` уже вызван и `!isStopped` (вызовы до `start()`, после `cancel()` / `commitAndAwaitFinal()` и при `data.count < 2` молча игнорируются).
@@ -1189,16 +1210,35 @@ pre-emphasis и без нормализации амплитуды.
 
 **Single-flight `runLoop()` (`Task.detached(priority: .utility)`):**
 1. Запускается ровно одна фоновая задача; параллельных CoreML-вызовов не возникает никогда.
-2. **Порог шага:** пока `totalReceivedSamples < timing.minInitialSamples` или `totalReceivedSamples - lastProcessedTotalSamples < timing.minStepSamples`, цикл спит `timing.pollInterval` и проверяет состояние снова (с учётом `Task.isCancelled` / `isStopped`).
-3. **Фильтр тишины и тихий rollover (`> 480_000` сэмплов без речи):** вычисляет RMS вновь пришедшего хвоста (сэмплов после `lastProcessedTotalSamples`) через `vDSP_rmsqv`:
-   - если `rms < timing.silenceRMSThreshold` (`!hasSpeechInTail`):
-     - если `!hasSeenSpeech || settledAfterSpeech` (речи ещё не было либо после речи уже выполнен завершающий прогон):
-       - при `state.samples.count > GigaAMModelCatalog.maxWindowSamples` выполняется **тихий rollover** без вызова CoreML:
-         - если `settledAfterSpeech == true`: весь речевой контент `state.samples` (`0..<state.samples.count`) уже распознан и лежит в `accumulator.currentSegment`; вызывается один раз `accumulator.endSegment()`, и весь учтённый снимок сбрасывается целиком через `_ = consumePrefixFromActiveWindow(state.samples.count)` (новые сэмплы, пришедшие параллельно после `snapshotState()`, сохраняются, а старый речевой хвост гарантированно удалён и не будет повторно декодирован при новой речи);
-         - если `!hasSeenSpeech` (чистая тишина с начала записи > 30 с): накопленная тишина сбрасывается тем же `_ = consumePrefixFromActiveWindow(state.samples.count)` без вызова CoreML;
-       - обновляется `lastProcessedTotalSamples = state.totalReceived`, CoreML **не вызывается** до появления нового голоса (`rms >= timing.silenceRMSThreshold`);
-     - если ранее была речь и `!settledAfterSpeech` — выполняет ровно **один** завершающий прогон по текущему окну, ставит `settledAfterSpeech = true` и больше не вызывает CoreML на последующей тишине;
-   - если `rms >= timing.silenceRMSThreshold` — выставляет `hasSeenSpeech = true`, сбрасывает `settledAfterSpeech = false` и выполняет прогон.
+2. **Порог шага:** если `!needsRollover` (`state.samples.count <= GigaAMModelCatalog.maxWindowSamples`) и при этом `totalReceivedSamples < timing.minInitialSamples` (по умолчанию `8_000` = 0.50 с) или `totalReceivedSamples - lastProcessedTotalSamples < timing.minStepSamples` (по умолчанию `4_800` = 0.30 с), цикл спит `timing.pollInterval` и проверяет состояние снова (с учётом `Task.isCancelled` / `isStopped`).
+3. **Покадровый адаптивный детектор речи, фильтр тишины и тихий rollover (`> 480_000` сэмплов без речи, OMF-4):** защищает старт диктовки от щелчка клавиши хоткея, стартового сигнала `Tink` (`0..40 мс`) и фонового комнатного шума.
+   - Константы детектора:
+     - `speechFrameSamples = 320` (`20 мс` @ 16 кГц)
+     - `onsetLookbackFrames = 75` (`1.5 с`)
+     - `maxEstimatedNoiseFloorRMS: Float = 0.020`
+     - `noiseFloorMultiplier: Float = 3.0`
+   - `private static func frameRMSValues(of samples: ArraySlice<Float>) -> [Float]` `[new]`:
+     - на пустом срезе (`samples.isEmpty`) возвращает `[]`;
+     - при `samples.count < 320` (`speechFrameSamples`) возвращает `[Self.rms(of: samples)]`;
+     - иначе вычисляет `RMS` через `vDSP_rmsqv` по каждому полному 320-сэмпловому фрейму.
+   - `private func hasSpeechActivity(in samples: [Float], tailCount: Int, hasSeenSpeech: Bool) -> Bool` `[new]`:
+     1. `allFrames = Self.frameRMSValues(of: samples[...])`; при `allFrames.isEmpty` вернуть `false`.
+     2. `recentFrames = Array(allFrames.suffix(Self.onsetLookbackFrames))`.
+     3. Вычислить 15-й перцентиль `p15All` по отсортированным `allFrames` (`sortedAll[max(0, min(sortedAll.count - 1, Int(Double(sortedAll.count) * 0.15)))]`) и `p15Recent` по отсортированным `recentFrames`.
+     4. `estimatedFloor = min(min(p15All, p15Recent), Self.maxEstimatedNoiseFloorRMS)`.
+     5. `effectiveThreshold = max(timing.silenceRMSThreshold, estimatedFloor * Self.noiseFloorMultiplier)`.
+     6. `tailSlice = samples.suffix(min(max(0, tailCount), samples.count))`, `tailFrames = Self.frameRMSValues(of: tailSlice)`, `activeTailFrames = tailFrames.reduce(0) { $0 + ($1 >= effectiveThreshold ? 1 : 0) }`.
+     7. Условие старта (`!hasSeenSpeech`): `activeRecentFrames = recentFrames.reduce(0) { $0 + ($1 >= effectiveThreshold ? 1 : 0) }`; вернуть `activeTailFrames >= 1 && activeRecentFrames >= timing.minSpeechOnsetFrames`. При возврате `false` сэмплы из `activeWindowSamples` **не удаляются** (кроме silent rollover `> 480_000`), чтобы первый согласный звук реальной речи не обрезался.
+     8. Условие продолжения (`hasSeenSpeech == true`): `minTailFrames = (tailFrames.count >= 2 && timing.minSpeechOnsetFrames >= 2) ? 2 : 1`; вернуть `activeTailFrames >= minTailFrames`.
+   - Поведение `runLoop()` по результату `hasSpeechInTail = hasSpeechActivity(in: state.samples, tailCount: newSamplesCount, hasSeenSpeech: hasSeenSpeech)`:
+     - если `!hasSpeechInTail`:
+       - если `!hasSeenSpeech || settledAfterSpeech` (устойчивой речи ещё не было либо после речи уже выполнен завершающий прогон):
+         - при `state.samples.count > GigaAMModelCatalog.maxWindowSamples` выполняется **тихий rollover** без вызова CoreML:
+           - если `settledAfterSpeech == true`: весь речевой контент `state.samples` (`0..<state.samples.count`) уже распознан и лежит в `accumulator.currentSegment`; вызывается один раз `accumulator.endSegment()`, и весь учтённый снимок сбрасывается целиком через `_ = consumePrefixFromActiveWindow(state.samples.count)` (новые сэмплы, пришедшие параллельно после `snapshotState()`, сохраняются, а старый речевой хвост гарантированно удалён и не будет повторно декодирован при новой речи);
+           - если `!hasSeenSpeech` (чистая тишина / шум без речи с начала записи > 30 с): накопленное окно сбрасывается тем же `_ = consumePrefixFromActiveWindow(state.samples.count)` без вызова CoreML;
+         - обновляется `lastProcessedTotalSamples = state.totalReceived`, CoreML **не вызывается** до появления речи (`hasSpeechInTail == true`);
+       - если ранее была речь и `!settledAfterSpeech` — выполняет ровно **один** завершающий прогон по текущему окну, ставит `settledAfterSpeech = true` и больше не вызывает CoreML на последующей тишине / фоновом шуме;
+     - если `hasSpeechInTail` — выставляет `hasSeenSpeech = true`, сбрасывает `settledAfterSpeech = false` и выполняет прогон.
 4. **Coalescing / Drop-While-Busy + адаптивный cooldown:**
    - пока идёт медленный прогон (например, холодный прогрев ANE ~11.8 с или медленный CPU), новые чанки из `appendPCM16(_:)` просто копятся в `activeWindowSamples`, не образуя очереди задач;
    - по окончании прогона длительностью `elapsed` цикл спит `min(max(elapsed, timing.minCooldownSeconds), timing.maxCooldownSeconds)` (кооперативно, прерываясь при отмене);
@@ -1248,7 +1288,7 @@ pre-emphasis и без нормализации амплитуды.
 - [ ] `[new]` GigaAM-v4: `handlesModel` = trim + регистронезависимо `"gigaam-v4-e2e-rnnt"`; `init` не требует `baseURL`/`apiKey`; `attempts = 1`; таймаут `max(configured, 60)`; локальные ошибки non-retryable; облачный WebSocket при локальной модели не стартует никогда; при `on_device_live_preview_enabled == true` + `isRuntimeSupported` + `.ready` + `!isDeleting` запускается локальное live-превью `GigaAMLiveTranscriptionService` (16 кГц, `providesFinalTranscript == false`, ADR-0013).
 - [ ] `[new]` `RealtimeTranscriptBackend`: свойства `preferredInputSampleRate` (дефолт `24_000`) и `providesFinalTranscript` (дефолт `true`); `GigaAMLiveTranscriptionService` возвращает `16_000` / `false`; `AppState.start(realtimeService:)` выставляет `setPCM16SampleRate`, `stopAndTranscribe()` отменяет превью-бэкенд без сброса `interimTranscript`, `resolveRawTranscript` для `!providesFinalTranscript` идёт сразу в WAV без 6-секундного `LiveFinishDecision`.
 - [ ] `[new]` `GigaAMModelRuntime.transcribeSamples(_:computeMode:)`: `activeTranscriptions`, отмена/перепланировка 300s idle-unload, `ensureLoaded(computeMode:)` до второго `try Task.checkCancellation()`.
-- [ ] `[new]` `GigaAMLiveTranscriptionService`: `appendPCM16` Int16 LE → Float32 `[-1.0, 1.0)` (игнор до `start()`, после `cancel()`, `< 2` B и нечётного хвоста); single-flight `runLoop()` с coalescing / drop-while-busy и адаптивным cooldown `0.35…1.20` с; фильтр тишины `vDSP_rmsqv` (`0.002`) с одним завершающим прогоном; тихий rollover (`!hasSpeechInTail && samples.count > 480_000`) сбрасывает весь учтённый снимок `consumePrefixFromActiveWindow(state.samples.count)` (при `settledAfterSpeech` с одним `accumulator.endSegment()`, при `!hasSeenSpeech` без CoreML); активный rollover `> 480_000` через `GigaAMMelExtractor.chunkRanges` + `LiveTranscriptAccumulator` всегда вызывает `accumulator.feedFinal(prefixText)` перед `accumulator.endSegment()` (даже при пустом `prefixText`); `onPartialUpdate` на main queue без дублей/пустых перезаписей и без поздних вызовов после `cancel()`; `commitAndAwaitFinal()` → `cancel()` + `""`.
+- [ ] `[new]` `GigaAMLiveTranscriptionService`: `appendPCM16` Int16 LE → Float32 `[-1.0, 1.0)` (игнор до `start()`, после `cancel()`, `< 2` B и нечётного хвоста); `TimingConfiguration` с дефолтами `minInitialSamples = 8_000` (0.50 с), `silenceRMSThreshold = 0.008` (`-42 dBFS`) и `minSpeechOnsetFrames` `[new]` (обратная совместимость `init(..., minSpeechOnsetFrames: Int? = nil)` со шкалой `max(1, min(8, (minInitialSamples / 320) / 2))`, дефолт `8` = `160 мс`); single-flight `runLoop()` с coalescing / drop-while-busy и адаптивным cooldown `0.35…1.20` с; покадровый адаптивный детектор `frameRMSValues(of:)` `[new]` (`320` сэмплов, `vDSP_rmsqv`) + `hasSpeechActivity(in:tailCount:hasSeenSpeech:)` `[new]` (`onsetLookbackFrames = 75`, `3× min(p15All, p15Recent)` с потолком `0.020`, `!hasSeenSpeech` без удаления сэмплов до rollover, `hasSeenSpeech` с `minTailFrames` и одним завершающим прогоном); тихий rollover (`!hasSpeechInTail && samples.count > 480_000`) сбрасывает весь учтённый снимок `consumePrefixFromActiveWindow(state.samples.count)` (при `settledAfterSpeech` с одним `accumulator.endSegment()`, при `!hasSeenSpeech` без CoreML); активный rollover `> 480_000` через `GigaAMMelExtractor.chunkRanges` + `LiveTranscriptAccumulator` всегда вызывает `accumulator.feedFinal(prefixText)` перед `accumulator.endSegment()` (даже при пустом `prefixText`); `onPartialUpdate` на main queue без дублей/пустых перезаписей и без поздних вызовов после `cancel()`; `commitAndAwaitFinal()` → `cancel()` + `""`.
 - [ ] `[new]` Фоновый прогрев CoreML/ANE: `AppState.init()` нормализует `transcriptionModel = AIProvider.adjustedBatchModel(current: transcriptionModel, provider: aiProvider)` и вызывает `prewarmLocalModelIfNeeded()` `[new]`; тот же хелпер вызывается в `setAIProvider(.onDevice)` и `beginRecording()`; `gigaAMComputeMode.didSet` последовательно делает `unload()` → `prewarmIfNeeded` в одной `Task.detached(priority: .utility)`; `GigaAMModelManager.startDownload()` после `.ready` (для `defaultModelDirectory()`) запускает фоновый `prewarmIfNeeded`.
 - [ ] `[new]` Mel: 16 кГц, nFFT/win 320, hop 160, `center = false`, periodic Hann, DFT-базис `320×161` через `vDSP_mmul`, 64 HTK-фильтра `0...8000` Гц без нормировки, `ln(clamp(x, 1e-9, 1e9))`; `melFrames = min(2999, (n − 320) / 160 + 1)`, `< 320` → `""` без CoreML; `features [1, 64, 2999]` с нулевым хвостом + `length [1]` Int32.
 - [ ] `[new]` Нарезка `> 480_000`: silence valley в 25–30 с куска, окно 1600 / шаг 800, разрез по центру тихого окна; склейка через `" "`.
@@ -1263,7 +1303,7 @@ pre-emphasis и без нормализации амплитуды.
 | Сущность | Раздел |
 |---|---|
 | `RealtimeTranscriptBackend.preferredInputSampleRate`, `RealtimeTranscriptBackend.providesFinalTranscript` (default extension `24_000` / `true`) `[new]` | §1.1, §2, §7.2, §7.3 |
-| `Sources/GigaAMLiveTranscriptionService.swift`: `final class GigaAMLiveTranscriptionService`, `SampleTranscriber`, `TimingConfiguration` `[new]` | §1, §2, §7.2, §8.8 |
+| `Sources/GigaAMLiveTranscriptionService.swift`: `final class GigaAMLiveTranscriptionService`, `SampleTranscriber`, `TimingConfiguration` (включая `minSpeechOnsetFrames` `[new]`), `frameRMSValues(of:)` `[new]`, `hasSpeechActivity(in:tailCount:hasSeenSpeech:)` `[new]` | §1, §2, §7.2, §8.8 |
 | `GigaAMModelRuntime.transcribeSamples(_:computeMode:)` `[new]` | §8.7, §8.8 |
 | `AppState.prewarmLocalModelIfNeeded()` (private) `[new]` | §8.7 |
 | `AppSettingsDefaults.onDeviceLivePreviewEnabled = true`, `AppState.onDeviceLivePreviewEnabled` (`on_device_live_preview_enabled`) `[new]` | §7.1, §7.2 |

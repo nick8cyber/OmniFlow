@@ -751,7 +751,7 @@ Mel front-end (`GigaAMMelExtractor`, спека 10 §8.3):
 ## 12c. GigaAMLiveTranscriptionTests (спека 10 §2, §8.7–8.8, ADR-0013) `[new]`
 
 Файл `Tests/GigaAMLiveTranscriptionTests.swift` `[new]`,
-`enum GigaAMLiveTranscriptionTests` `[new]`; `run()` вызывает **10** детерминированных
+`enum GigaAMLiveTranscriptionTests` `[new]`; `run()` вызывает **12** детерминированных
 тестов **без сети и без 483 МБ весов**, используя инъекцию
 `GigaAMLiveTranscriptionService.SampleTranscriber` `[new]` и ускоренный
 `TimingConfiguration` `[new]` (малые `pollInterval` и cooldown, чтобы прогон
@@ -823,6 +823,36 @@ Mel front-end (`GigaAMMelExtractor`, спека 10 §8.3):
     очищая старый `currentSegment` вместо его фиксации в коммитнутой истории, и
     после декодирования остатка `workingSamples` старый interim-текст не
     дублируется в опубликованном превью.
+11. **testStartupTransientClickAndRoomNoiseDoNotTriggerPrematureInference** `[new]` —
+    регрессия ложного первого слова на старте записи от щелчка клавиши хоткея,
+    сигнала `Tink` и фонового комнатного шума (OMF-4): на продакшн-подобных
+    параметрах (`minInitialSamples = 8_000`, `silenceRMSThreshold = 0.008`,
+    автоматический `minSpeechOnsetFrames = 8`) проверяет, что:
+    - стартовый клик/`Tink` (`60 мс` = 3 фрейма по 320 сэмплов) и комнатный шум
+      (`RMS` ниже `0.008`) дают **0** вызовов `SampleTranscriber`;
+    - одиночный короткий стук (`100 мс` = 5 фреймов) также даёт **0** вызовов
+      `SampleTranscriber` (если оба импульса проверяются в одном экземпляре
+      сервиса, между `60 мс` кликом/`Tink` и `100 мс` стуком выдерживается
+      `>= 1.5 с` комнатного шума, чтобы стартовый клик вышел за пределы окна
+      `onsetLookbackFrames = 75` и `3 + 5 = 8` не сложились в одном окне;
+      альтернативно клик/`Tink` и одиночный стук проверяются в двух независимых
+      подопытных сериях);
+    - последующая устойчивая речь (`>= 160 мс`, `>= 8` активных фреймов выше
+      `effectiveThreshold`) запускает `SampleTranscriber`, и переданный буфер
+      сохраняет накопленные сэмплы (при возврате `false` на `!hasSeenSpeech`
+      сэмплы из `activeWindowSamples` не удаляются до silent rollover `> 480_000`,
+      чтобы первый согласный звук не обрезался).
+12. **testElevatedRoomNoiseSettlesAfterSpeechPause** `[new]` —
+    регрессия адаптивной шумовой полки при повышенном комнатном шуме (OMF-4):
+    при устойчивом фоновом шуме выше базового порога (`RMS > 0.008`, но
+    `<= maxEstimatedNoiseFloorRMS = 0.020`) адаптивный порог
+    `effectiveThreshold = max(silenceRMSThreshold, estimatedFloor * 3.0)` (где
+    `estimatedFloor = min(min(p15All, p15Recent), 0.020)`) удерживает **0**
+    вызовов `SampleTranscriber` на одном шуме, запускает инференс на
+    последующей реальной речи (выше `effectiveThreshold`), а после возврата в
+    тот же повышенный комнатный шум выполняет ровно **один** завершающий прогон
+    (`settledAfterSpeech = true`), после чего дальнейший шум даёт **0** новых
+    вызовов `SampleTranscriber`.
 
 ---
 
@@ -875,7 +905,7 @@ Mel front-end (`GigaAMMelExtractor`, спека 10 §8.3):
 - [ ] PasteboardPolicy: 4 теста §12a — маркеры Universal Clipboard, пропуск snapshot для remote и при отключённом preserveClipboard, фильтрация lazy file promises, 4 transient-маркера (§12a)
 - [ ] AIProvider: миграция по модели, batch/live-подстройка при смене провайдера, skipsLLMCleanup по режиму smart/verbatim (§8d)
 - [ ] `[new]` GigaAM: 18 тестов §12b — mel (`32_000 → 199`, `480_000 → 2999`, `< 320 → 0`, `[1, 64, 2999]`, Hann, 64 HTK, `ln(clamp)`), silence-valley chunking, токенайзер, жадный RNN-T на моке (blank / multi-symbol / кап 10 / strides), манифест 11 файлов `483_142_745` B, SHA-256 с отказом на 1 байте до компиляции, маршрутизация `onDevice` / `OnDeviceLLMBackend`, `TranscriptionService` без ключа и URL, `attempts == 1`, non-retryable локальные ошибки, защита от подмены на «No internet», `isRuntimeSupported(osMajorVersion:)` (`13/14 → false`, `15/26 → true`), `effectiveLLMProvider` и пустые LLM-URL/ключ при `onDevice + none`, загрузка синтетических PCM16 WAV через `GigaAMMelExtractor.loadSamples(from:)` без ошибки EOF (`testLoadSamples16kMonoPCM16WAV`: 16 kHz mono `24_000` / `70_000` кадров; `testLoadSamplesResamples48kStereoPCM16WAV`: 48 kHz stereo `48_000` / `72_000` кадров → 16 kHz mono)
-- [ ] `[new]` GigaAMLiveTranscriptionTests: 10 тестов §12c — контракты `RealtimeTranscriptBackend` (`16_000`/`false` vs `24_000`/`true`) и `AppSettingsDefaults.onDeviceLivePreviewEnabled == true`; `appendPCM16` (Int16 LE → Float32 `[-1, 1)`, пустые/нечётный байт/до start/после cancel); single-flight coalescing / drop-while-busy; фильтр тишины (ровно 1 завершающий прогон после речи → 0 на тишине → пробуждение на голосе); стабилизация `onPartialUpdate` на main queue (без дублей и пустой перезаписи); rollover `> 480_000` через silence-valley + `LiveTranscriptAccumulator`; кооперативная отмена `cancel()` / `commitAndAwaitFinal() == ""` без поздних `onPartialUpdate`; `GigaAMModelRuntime.transcribeSamples(_:computeMode:)` (`localModelNotInstalled` на пустом каталоге); `testSilentRolloverDropsEntireSettledWindowWithoutDuplication` `[new]` (полный сброс settled-окна на тихом rollover без дублирования слов и 0 вызовов CoreML на тишине); `testActiveRolloverWithEmptyPrefixClearsStaleInterim` `[new]` (безусловный `feedFinal(prefixText)` перед `endSegment()` при пустом префиксе)
+- [ ] `[new]` GigaAMLiveTranscriptionTests: 12 тестов §12c — контракты `RealtimeTranscriptBackend` (`16_000`/`false` vs `24_000`/`true`) и `AppSettingsDefaults.onDeviceLivePreviewEnabled == true`; `appendPCM16` (Int16 LE → Float32 `[-1, 1)`, пустые/нечётный байт/до start/после cancel); single-flight coalescing / drop-while-busy; фильтр тишины (ровно 1 завершающий прогон после речи → 0 на тишине → пробуждение на голосе); стабилизация `onPartialUpdate` на main queue (без дублей и пустой перезаписи); rollover `> 480_000` через silence-valley + `LiveTranscriptAccumulator`; кооперативная отмена `cancel()` / `commitAndAwaitFinal() == ""` без поздних `onPartialUpdate`; `GigaAMModelRuntime.transcribeSamples(_:computeMode:)` (`localModelNotInstalled` на пустом каталоге); `testSilentRolloverDropsEntireSettledWindowWithoutDuplication` `[new]` (полный сброс settled-окна на тихом rollover без дублирования слов и 0 вызовов CoreML на тишине); `testActiveRolloverWithEmptyPrefixClearsStaleInterim` `[new]` (безусловный `feedFinal(prefixText)` перед `endSegment()` при пустом префиксе); `testStartupTransientClickAndRoomNoiseDoNotTriggerPrematureInference` `[new]` (0 вызовов на клике/`Tink` 60 мс, одиночном стуке 100 мс и комнатном шуме, старт на устойчивой речи `>= 160 мс` без обрезания сэмплов); `testElevatedRoomNoiseSettlesAfterSpeechPause` `[new]` (адаптивная шумовая полка `3× p15` с потолком `0.020`: 0 ложных стартов на повышенном шуме и ровно 1 завершающий прогон после паузы)
 - [ ] Тесты без сети и без AppKit-зависимостей; компоновка только с TEST_PRODUCTION_SOURCES (спека 33)
 
 ---
@@ -884,9 +914,9 @@ Mel front-end (`GigaAMMelExtractor`, спека 10 §8.3):
 
 | Сущность | Раздел |
 |---|---|
-| `Tests/GigaAMLiveTranscriptionTests.swift`, `enum GigaAMLiveTranscriptionTests` (10 тестов, включая № 9 `testSilentRolloverDropsEntireSettledWindowWithoutDuplication` `[new]` и № 10 `testActiveRolloverWithEmptyPrefixClearsStaleInterim` `[new]`), вызов `GigaAMLiveTranscriptionTests.run()` в `TestMain` `[new]` | §1.1, §12c, §13 |
+| `Tests/GigaAMLiveTranscriptionTests.swift`, `enum GigaAMLiveTranscriptionTests` (12 тестов, включая № 9 `testSilentRolloverDropsEntireSettledWindowWithoutDuplication` `[new]`, № 10 `testActiveRolloverWithEmptyPrefixClearsStaleInterim` `[new]`, № 11 `testStartupTransientClickAndRoomNoiseDoNotTriggerPrematureInference` `[new]` и № 12 `testElevatedRoomNoiseSettlesAfterSpeechPause` `[new]`), вызов `GigaAMLiveTranscriptionTests.run()` в `TestMain` `[new]` | §1.1, §12c, §13 |
 | `AppSettingsDefaultsTests.testOnDeviceLivePreviewIsEnabledByDefault` (`AppSettingsDefaults.onDeviceLivePreviewEnabled == true`) `[new]` | §12 |
-| проверяемые продакшн-сущности ADR-0013: `GigaAMLiveTranscriptionService`, `SampleTranscriber`, `TimingConfiguration`, `RealtimeTranscriptBackend.preferredInputSampleRate` / `providesFinalTranscript`, `GigaAMModelRuntime.transcribeSamples(_:computeMode:)`, `AppSettingsDefaults.onDeviceLivePreviewEnabled` `[new]` | §12, §12c, §13 |
+| проверяемые продакшн-сущности ADR-0013: `GigaAMLiveTranscriptionService`, `SampleTranscriber`, `TimingConfiguration` (включая `minSpeechOnsetFrames` `[new]`), `frameRMSValues(of:)` `[new]`, `hasSpeechActivity(in:tailCount:hasSeenSpeech:)` `[new]`, `RealtimeTranscriptBackend.preferredInputSampleRate` / `providesFinalTranscript`, `GigaAMModelRuntime.transcribeSamples(_:computeMode:)`, `AppSettingsDefaults.onDeviceLivePreviewEnabled` `[new]` | §12, §12c, §13 |
 | `Tests/GigaAMTests.swift`, `enum GigaAMTests` (18 тестов, включая `testLoadSamples16kMonoPCM16WAV` и `testLoadSamplesResamples48kStereoPCM16WAV`), вызов `GigaAMTests.run()` в `TestMain` `[new]` | §1.1, §12b |
 | тесты 15 `testRuntimeSupportRequiresMacOS15` и 16 `testOnDeviceNoneIsolatesLLMCredentials` `[new]` | §12b |
 | тестовый двойник `MockGigaAMBackend: GigaAMCoreMLBackend` (private в `GigaAMTests.swift`) `[new]` | §12b |
