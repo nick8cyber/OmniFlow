@@ -906,18 +906,20 @@ final class GigaAMLiveTranscriptionService: RealtimeTranscriptBackend, @unchecke
 
     struct TimingConfiguration: Equatable, Sendable {        // [new]
         let pollInterval: TimeInterval                       // 0.08
-        let minInitialSamples: Int                           // 6_400 (0.40 с @ 16 kHz)
+        let minInitialSamples: Int                           // 8_000 (0.50 с @ 16 kHz)
         let minStepSamples: Int                              // 4_800 (0.30 с @ 16 kHz)
         let minCooldownSeconds: TimeInterval                 // 0.35
         let maxCooldownSeconds: TimeInterval                 // 1.20
-        let silenceRMSThreshold: Float                       // 0.002
+        let silenceRMSThreshold: Float                       // 0.008 (-42 dBFS)
+        let minSpeechOnsetFrames: Int                        // [new] 8 (160 мс при minInitialSamples = 8_000)
         static let `default`: TimingConfiguration
         init(pollInterval: TimeInterval = 0.08,
-             minInitialSamples: Int = 6_400,
+             minInitialSamples: Int = 8_000,
              minStepSamples: Int = 4_800,
              minCooldownSeconds: TimeInterval = 0.35,
              maxCooldownSeconds: TimeInterval = 1.20,
-             silenceRMSThreshold: Float = 0.002)
+             silenceRMSThreshold: Float = 0.008,
+             minSpeechOnsetFrames: Int? = nil)               // [new] nil → max(1, min(8, (minInitialSamples / 320) / 2))
     }
 
     var onPartialUpdate: ((String) -> Void)?                 // main queue, непустые уникальные строки
@@ -1732,7 +1734,7 @@ final class RecordingOverlayManager {
 | Сущность | Файл | Раздел |
 |---|---|---|
 | `RealtimeTranscriptBackend.preferredInputSampleRate`, `RealtimeTranscriptBackend.providesFinalTranscript` (default extension `24_000` / `true`) `[new]` | `Sources/RealtimeTranscriptBackend.swift` | §4.4 |
-| `Sources/GigaAMLiveTranscriptionService.swift`: `final class GigaAMLiveTranscriptionService`, `SampleTranscriber`, `TimingConfiguration` `[new]` | `[new]` | §1.2, §4.8 |
+| `Sources/GigaAMLiveTranscriptionService.swift`: `final class GigaAMLiveTranscriptionService`, `SampleTranscriber`, `TimingConfiguration` (включая `minSpeechOnsetFrames` и 7-аргументный `init(..., minSpeechOnsetFrames: Int? = nil)` `[new]`) `[new]` | `[new]` | §1.2, §4.8 |
 | `GigaAMModelRuntime.transcribeSamples(_:computeMode:)` `[new]` | `Sources/GigaAMTranscriber.swift` | §4.8 |
 | `AudioRecorder.setPCM16SampleRate(_:)`, `pcm16SampleRateLock`, `pcm16Format16k`; проверка `converter.outputFormat == target` в `LockedConverterCache.get(matching:target:)` `[new]` | `Sources/AudioRecorder.swift` | §3.1 |
 | `AppSettingsDefaults.onDeviceLivePreviewEnabled = true` `[new]` | `Sources/AppSettingsDefaults.swift` | §2.1 |
