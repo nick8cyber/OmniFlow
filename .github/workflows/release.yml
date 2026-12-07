@@ -162,7 +162,7 @@ jobs:
 
       # --- Release ---
       - name: Create Release
-        uses: softprops/action-gh-release@v3.0.4
+        uses: softprops/action-gh-release@v3.0.5
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           name: OmniFlow ${{ steps.version.outputs.version }}
@@ -215,7 +215,7 @@ jobs:
         run: dotnet publish windows/src/OmniFlow/OmniFlow.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -p:DebugType=none -p:DebugSymbols=false -o windows/dist
 
       - name: Attach to release
-        uses: softprops/action-gh-release@v3.0.4
+        uses: softprops/action-gh-release@v3.0.5
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           make_latest: false
